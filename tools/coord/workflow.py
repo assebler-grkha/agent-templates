@@ -91,9 +91,11 @@ class Workflow:
                    SELECT id FROM coord_workflow_tasks WHERE :session IS NOT NULL
                    AND :session IN (coordinator, requester, session_id)
                )
-               SELECT t.*, d.dependency_id, prerequisite.status AS dependency_status,
+               SELECT t.*, h.task_id IS NOT NULL AS handoff_requested,
+                      d.dependency_id, prerequisite.status AS dependency_status,
                       p.revision AS checkpoint_revision, p.progress, p.next_step, p.saved_at
                FROM visible v JOIN coord_workflow_tasks t ON t.id = v.id
+               LEFT JOIN coord_pending_handoffs h ON h.task_id = t.id
                LEFT JOIN coord_workflow_checkpoints p ON p.rowid = (
                    SELECT MAX(rowid) FROM coord_workflow_checkpoints WHERE task_id = t.id
                )
@@ -686,6 +688,70 @@ class Workflow:
             )
             return self.task(db, task_id)
 
+    @staticmethod
+    def detach_session(db, task: dict) -> None:
+        db.execute(
+            """INSERT INTO coord_workflow_recovery (task_id, session_generation, replaced_session)
+               VALUES (?,2,?) ON CONFLICT (task_id) DO UPDATE SET
+               session_generation = session_generation + 1, replaced_session = excluded.replaced_session""",
+            (task["id"], task["session_id"]),
+        )
+        db.execute(
+            "UPDATE coord_workflow_tasks SET session_id = NULL WHERE id = ?",
+            (task["id"],),
+        )
+
+    def request_handoff(self, data: dict) -> dict:
+        with self.transaction() as db:
+            task = self.task(db, data["id"])
+            if (
+                data["session"] != task["coordinator"]
+                or data["agent"] != "coord-coordinator"
+            ):
+                raise Forbidden("Only the coordinator can request a replacement")
+            self.check_revision(task, data["revision"])
+            if (
+                task["status"] == "stopping"
+                and db.execute(
+                    "SELECT 1 FROM coord_pending_handoffs WHERE task_id = ?",
+                    (task["id"],),
+                ).fetchone()
+            ):
+                return task
+            if task["status"] not in {"running", "failed"} or not task["session_id"]:
+                raise Conflict(
+                    "Replacement requires an assigned running or failed session"
+                )
+            if not self.latest_checkpoint(db, task["id"], task["revision"]):
+                raise Conflict(
+                    "Save a checkpoint for this revision before replacing the executor"
+                )
+            db.execute(
+                "INSERT INTO coord_pending_handoffs (task_id, revision, session_id) VALUES (?,?,?)",
+                (task["id"], task["revision"], task["session_id"]),
+            )
+            db.execute(
+                "UPDATE coord_workflow_tasks SET status = 'stopping' WHERE id = ?",
+                (task["id"],),
+            )
+            return self.task(db, task["id"])
+
+    def complete_handoff(self, db, task: dict) -> bool:
+        pending = db.execute(
+            "DELETE FROM coord_pending_handoffs WHERE task_id = ? AND revision = ? AND session_id = ?",
+            (task["id"], task["revision"], task["session_id"]),
+        )
+        if not pending.rowcount:
+            return False
+        db.execute(
+            """UPDATE coord_workflow_direct_messages SET state = 'discarded'
+               WHERE recipient = ? AND state = 'pending'""",
+            (task["session_id"],),
+        )
+        self.detach_session(db, task)
+        self.retry(db, self.task(db, task["id"]))
+        return True
+
     def session_ended(self, session: str, *, deleted: bool) -> dict:
         with self.transaction() as db:
             if deleted:
@@ -703,6 +769,12 @@ class Workflow:
             task = dict(row)
             if task["status"] not in {"start", "running", "stopping", "failed"}:
                 return {"task": task}
+            if (
+                deleted
+                and task["status"] == "stopping"
+                and self.complete_handoff(db, task)
+            ):
+                return {"task": self.task(db, task["id"])}
             if deleted and (
                 task["status"] == "stopping"
                 or (
@@ -720,16 +792,7 @@ class Workflow:
                     f"Сессия {task['id']} удалена. Задача закрыта, резерв освобождён.",
                 )
             elif deleted:
-                db.execute(
-                    """INSERT INTO coord_workflow_recovery (task_id, session_generation, replaced_session)
-                       VALUES (?,2,?) ON CONFLICT (task_id) DO UPDATE SET
-                       session_generation = session_generation + 1, replaced_session = excluded.replaced_session""",
-                    (task["id"], session),
-                )
-                db.execute(
-                    "UPDATE coord_workflow_tasks SET session_id = NULL WHERE id = ?",
-                    (task["id"],),
-                )
+                self.detach_session(db, task)
                 self.fail(db, task, "The OpenCode session was deleted")
             elif task["status"] in {"start", "running"}:
                 self.fail(db, task, "The OpenCode turn failed")
@@ -740,6 +803,8 @@ class Workflow:
             task = self.task(db, data["id"])
             self.check_revision(task, data["revision"])
             if task["status"] == "stopping" and task["session_id"] == data["session"]:
+                if self.complete_handoff(db, task):
+                    return self.task(db, task["id"])
                 db.execute(
                     "UPDATE coord_workflow_tasks SET status = 'cancelled' WHERE id = ?",
                     (task["id"],),
@@ -826,6 +891,10 @@ class Workflow:
                     raise Conflict(
                         "Close delegated tasks before cancelling their parent"
                     )
+                db.execute(
+                    "DELETE FROM coord_pending_handoffs WHERE task_id = ?",
+                    (task["id"],),
+                )
                 db.execute(
                     "UPDATE coord_workflow_tasks SET status = ? WHERE id = ?",
                     ("stopping" if task["session_id"] else "cancelled", task["id"]),
@@ -944,6 +1013,7 @@ class Workflow:
         if operation == "integration":
             return integration(self.workspaces, data)
         handlers = {
+            "handoff": self.request_handoff,
             "workspace-create": self.workspaces.create,
             "workspace-list": self.workspaces.list,
             "workspace-candidates": self.workspaces.recovery_candidates,
@@ -996,7 +1066,10 @@ class Workflow:
                     origin = canonical(data["origin"])
                     notices = db.execute(
                         """SELECT m.* FROM coord_workflow_messages m JOIN coord_workflow_tasks t ON t.id = m.task_id
-                           WHERE t.coordinator_directory = ? AND m.delivered = 0 AND m.retry_after <= ? ORDER BY m.rowid LIMIT 20""",
+                           WHERE t.coordinator_directory = ? AND m.delivered = 0 AND m.retry_after <= ?
+                           AND NOT EXISTS (SELECT 1 FROM coord_pending_handoffs h WHERE h.session_id = m.recipient)
+                           AND NOT EXISTS (SELECT 1 FROM coord_workflow_recovery r WHERE r.replaced_session = m.recipient)
+                           ORDER BY m.rowid LIMIT 20""",
                         (origin, now_ts()),
                     )
                     return {

@@ -141,6 +141,12 @@ CREATE TABLE IF NOT EXISTS coord_workflow_checkpoints (
 
 CREATE INDEX IF NOT EXISTS coord_workflow_checkpoint_task ON coord_workflow_checkpoints(task_id);
 
+CREATE TABLE IF NOT EXISTS coord_pending_handoffs (
+    task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id),
+    revision INTEGER NOT NULL,
+    session_id TEXT NOT NULL UNIQUE
+);
+
 CREATE TABLE IF NOT EXISTS coord_workflow_recovery (
     task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id),
     session_generation INTEGER NOT NULL DEFAULT 1,

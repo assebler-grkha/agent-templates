@@ -14,7 +14,8 @@ type ToolContext = { sessionID: string; agent: string; messageID: string; id: st
 type Checkpoint = { revision: number; progress: string; next_step: string; saved_at: string };
 type Task = { id: string; title: string; status: string; directory: string; role: string;
   coordinator: string; requester: string; session_id: string | null; brief: string; managed: number;
-  revision: number; session_generation?: number; checkpoint?: Checkpoint | null; revision_text?: string | null };
+  revision: number; session_generation?: number; checkpoint?: Checkpoint | null; revision_text?: string | null;
+  handoff_requested?: number };
 type Notice = { id: string; task_id: string; recipient: string; text: string; from_address?: string };
 type Workspace = { id: string; directory: string; status: string };
 type RecoveryCandidate = { id: string; name: string; coordinator: string };
@@ -263,6 +264,45 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       return tasks.find((task) => task.id === id);
     }
 
+    async function inspectProgress(task: Task, threshold: number) {
+      const sessionID = task.session_id;
+      const result = {
+        id: task.id, status: task.status, revision: task.revision,
+        replacing: Boolean(task.handoff_requested), checkpoint: task.checkpoint,
+      };
+      if (!sessionID) return result;
+      const session = await ctx.session.get({ sessionID });
+      const messages = await ctx.session.context({ sessionID });
+      let updated = session.time.updated;
+      let lastCall: string | undefined;
+      let repeated = 0;
+      let toolName: string | undefined;
+      for (const message of messages.slice(-24)) {
+        if (message.type !== "assistant") {
+          if (message.type === "user" || message.type === "synthetic") {
+            lastCall = undefined;
+            repeated = 0;
+            toolName = undefined;
+          }
+          continue;
+        }
+        updated = Math.max(updated, message.time.completed ?? message.time.streamed ?? message.time.created);
+        for (const part of message.content) {
+          if (part.type !== "tool") continue;
+          const call = JSON.stringify([part.name, part.state.input]);
+          repeated = call === lastCall ? repeated + 1 : 1;
+          lastCall = call;
+          toolName = part.name;
+        }
+      }
+      const quietSeconds = Math.max(0, Math.floor((Date.now() - updated) / 1000));
+      return {
+        ...result, busy: sessionBusy(session.time), quiet_seconds: quietSeconds,
+        last_tool: toolName, consecutive_calls: repeated,
+        check_progress: task.status === "running" && (quietSeconds >= threshold || repeated >= 3),
+      };
+    }
+
     async function checkWorkspaceIdle(directory: string) {
       let cursor: string | undefined;
       do {
@@ -447,6 +487,24 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           }
           return tool("decide", decision, context);
         },
+      });
+      editor.add({
+        name: "progress", description: "Проверить паузу в работе и повторяющиеся вызовы. Порог задаётся в секундах. Сигнал требует проверки координатором.",
+        options: toolOptions,
+        input: input({ id: string, quiet_seconds: { type: "integer", minimum: 1 } }, ["id"]),
+        execute: async (args, context) => {
+          const { id, quiet_seconds = 900 } = args as { id: string; quiet_seconds?: number };
+          if (context.agent !== "coord-coordinator") throw new Error("Проверку выполняет координатор.");
+          const task = await taskFor(context.sessionID, id);
+          if (!task || task.coordinator !== context.sessionID) throw new Error("Задача недоступна.");
+          return { content: JSON.stringify(await inspectProgress(task, quiet_seconds)) };
+        },
+      });
+      editor.add({
+        name: "handoff", description: "Остановить исполнителя и продолжить с текущей контрольной точки в новой сессии той же роли. Только по решению координатора.",
+        options: toolOptions,
+        input: input({ id: string, revision }, ["id", "revision"]),
+        execute: (args, context) => tool("handoff", args as object, context),
       });
       editor.add({
         name: "cleanup", description: "Убрать чистый worktree Coord после интеграции ветки. Проверь, что исполнитель закончил ход.",
