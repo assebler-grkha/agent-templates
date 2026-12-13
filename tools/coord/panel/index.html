@@ -3,23 +3,55 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>coord panel</title>
+<title>Coord</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<header>
-  <h1>coord</h1>
-  <select id="workspace"></select>
-  <span id="status"></span>
+<header class="topbar">
+  <div class="topbar-content">
+    <span class="brand">Coord</span>
+    <span id="current-section" class="current-section">Агенты OpenCode</span>
+    <button id="section-toggle" class="section-toggle" type="button" aria-controls="sections" aria-expanded="false">Разделы</button>
+    <nav id="sections" aria-label="Разделы Coord">
+      <button type="button" data-tab="activity" aria-current="page">Агенты OpenCode</button>
+      <button type="button" data-tab="board">Доска</button>
+      <button type="button" data-tab="approvals">Согласования</button>
+      <button type="button" data-tab="policy">Политика</button>
+    </nav>
+  </div>
 </header>
-<nav>
-  <button data-tab="board" class="active">Board</button>
-  <button data-tab="approvals">Approvals</button>
-  <button data-tab="policy">Policy</button>
-</nav>
-<main id="board" class="tab active"></main>
-<main id="approvals" class="tab"></main>
-<main id="policy" class="tab"></main>
-<script src="/app.js"></script>
+<div id="legacy-controls" class="legacy-controls" hidden>
+  <select id="workspace" aria-label="Рабочее пространство"></select>
+  <span id="status"></span>
+</div>
+<main id="activity" class="tab">
+  <div class="activity-heading">
+    <h1>Работа агентов</h1>
+    <select id="activity-project" aria-label="Проект OpenCode">
+      <option value="">Все проекты</option>
+    </select>
+  </div>
+  <dl class="activity-summary" aria-label="Сводка по задачам">
+    <div><dt>В работе</dt><dd id="activity-running">–</dd></div>
+    <div><dt>Ожидают</dt><dd id="activity-waiting">–</dd></div>
+    <div><dt>Завершены</dt><dd id="activity-closed">–</dd></div>
+  </dl>
+  <div class="activity-columns">
+    <section class="activity-card activity-list" aria-labelledby="activity-list-title">
+      <h2 id="activity-list-title">Задачи</h2>
+      <ul id="activity-tasks" class="activity-tasks">
+        <li class="activity-placeholder">Загружаем задачи…</li>
+      </ul>
+    </section>
+    <section id="activity-detail" class="activity-card activity-detail" aria-label="Сведения о выбранной задаче">
+      <h2>Выберите задачу</h2>
+    </section>
+  </div>
+  <p id="activity-feedback" class="activity-feedback" role="status">Данные обновляются автоматически</p>
+</main>
+<main id="board" class="tab" hidden></main>
+<main id="approvals" class="tab" hidden></main>
+<main id="policy" class="tab" hidden></main>
+<script type="module" src="/app.js"></script>
 </body>
 </html>

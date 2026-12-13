@@ -49,6 +49,7 @@ class WorkflowTest(unittest.TestCase):
     ):
         if "workspace_id" not in fields:
             fields.setdefault("directory", str(self.repo))
+        fields.setdefault("origin", str(self.repo))
         return self.flow.create(
             dict(
                 key=key,
@@ -58,7 +59,6 @@ class WorkflowTest(unittest.TestCase):
                 title="Test",
                 description="Run task",
                 acceptance="Return result",
-                origin=str(self.repo),
                 **fields,
             )
         )
@@ -81,6 +81,30 @@ class WorkflowTest(unittest.TestCase):
                 kind="result",
                 text="Checked",
             )
+        )
+
+    def test_activity_filters_projects_and_limits_reports_to_the_selected_task(self):
+        task = self.create("report", role="coord-researcher")
+        self.start(task, "worker")
+        self.report(task, "worker")
+        running = self.create("running", role="coord-researcher")
+        self.start(running, "other-worker")
+        other = self.create(
+            "queue", role="coord-reviewer", origin=str(self.repo.parent)
+        )
+        all_projects = self.flow.activity(None, task["id"])
+        self.assertEqual(
+            all_projects["counts"], {"running": 1, "waiting": 2, "closed": 0}
+        )
+        self.assertEqual(all_projects["tasks"][0]["id"], running["id"])
+        self.assertEqual(all_projects["detail"]["report"], "Checked")
+        for row in all_projects["tasks"]:
+            self.assertNotIn("brief", row)
+            self.assertNotIn("report", row)
+        filtered = self.flow.activity(str(self.repo.parent), task["id"])
+        self.assertEqual([row["id"] for row in filtered["tasks"]], [other["id"]])
+        self.assertEqual(
+            filtered["detail"], {"id": other["id"], "report": None, "error": None}
         )
 
     def test_create_reserves_git_checkout_and_is_idempotent(self):

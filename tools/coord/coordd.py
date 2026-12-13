@@ -21,7 +21,6 @@ from urllib.parse import parse_qs, urlparse
 
 from core import (
     connect,
-    init_schema,
     resolve_db_path,
     Store,
     backup_db,
@@ -66,26 +65,18 @@ class DaemonState:
 
     def init(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.db_path.exists():
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        # backup if coord tables absent
         try:
-            conn = connect(self.db_path)
-            try:
-                row = conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='coord_meta'"
-                ).fetchone()
-                if not row:
-                    backup_db(self.db_path)
-                init_schema(conn)
-                # schema version
-                conn.execute(
-                    "INSERT OR REPLACE INTO coord_meta(key, value, updated_at) VALUES (?,?,?)",
-                    ("schema_version", SCHEMA_VERSION, time.time()),
-                )
-                conn.commit()
-            finally:
-                conn.close()
+            if self.db_path.exists():
+                conn = connect(self.db_path)
+                try:
+                    existing = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='coord_meta'"
+                    ).fetchone()
+                    if not existing:
+                        backup_db(self.db_path)
+                finally:
+                    conn.close()
+            self.store = Store(self.db_path)
         except sqlite3.Error as e:
             log(f"schema init error: {e}")
             raise
@@ -400,7 +391,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 )
             return
 
-        if path in ("/app.js", "/style.css"):
+        if path in ("/app.js", "/activity.js", "/style.css"):
             f = PANEL_DIR / path.lstrip("/")
             if f.exists():
                 ct = (
@@ -418,6 +409,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not sid:
                 send_json(self, 401, {"error": "unauthorized"})
                 return
+
+        if path == "/api/activity":
+            try:
+                activity = Workflow(STATE.store, RUNTIME_DIR / "worktrees").activity(
+                    qs.get("project", [None])[0], qs.get("task", [None])[0]
+                )
+            except (OSError, ValueError):
+                send_json(self, 400, {"error": "invalid project"})
+                return
+            except sqlite3.Error as error:
+                log(f"activity query failed: {error}")
+                send_json(self, 503, {"error": "activity temporarily unavailable"})
+                return
+            send_json(self, 200, activity)
+            return
 
         if path == "/api/session":
             workspaces = []
@@ -798,7 +804,6 @@ def main() -> int:
 
     try:
         STATE.init()
-        STATE.store = Store(STATE.db_path)
         threading.Thread(target=ticker, daemon=True).start()
         log(f"coordd started pid={os.getpid()} port={STATE.port} db={STATE.db_path}")
         httpd.serve_forever()

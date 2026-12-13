@@ -407,6 +407,59 @@ class Workflow:
             )
             return self.task(db, task_id)
 
+    def activity(self, project: str | None, selected: str | None) -> dict:
+        if project:
+            project = canonical(project)
+        with self.store._conn() as db, db:
+            db.execute("BEGIN")
+            projects = db.execute(
+                "SELECT DISTINCT coordinator_directory FROM coord_workflow_tasks ORDER BY coordinator_directory"
+            )
+            counts = {"running": 0, "waiting": 0, "closed": 0}
+            for status, total in db.execute(
+                """SELECT status, COUNT(*) FROM coord_workflow_tasks
+                   WHERE (? IS NULL OR coordinator_directory = ?) GROUP BY status""",
+                (project, project),
+            ):
+                if status in {"accepted", "cancelled"}:
+                    counts["closed"] += total
+                elif status in {"running", "stopping"}:
+                    counts["running"] += total
+                else:
+                    counts["waiting"] += total
+            tasks = [
+                dict(row)
+                for row in db.execute(
+                    """SELECT id, role, title, status, coordinator_directory, directory, branch,
+                              session_id, parent_id, workspace_id, revision
+                       FROM coord_workflow_tasks WHERE (? IS NULL OR coordinator_directory = ?)
+                       ORDER BY CASE
+                           WHEN status IN ('running','stopping') THEN 0
+                           WHEN status IN ('accepted','cancelled') THEN 2
+                           ELSE 1
+                       END, created_at DESC, rowid DESC LIMIT 100""",
+                    (project, project),
+                )
+            ]
+            detail = None
+            if tasks:
+                task_id = next(
+                    (task["id"] for task in tasks if task["id"] == selected),
+                    tasks[0]["id"],
+                )
+                detail = dict(
+                    db.execute(
+                        "SELECT id, report, error FROM coord_workflow_tasks WHERE id = ?",
+                        (task_id,),
+                    ).fetchone()
+                )
+            return {
+                "projects": [row[0] for row in projects],
+                "counts": counts,
+                "tasks": tasks,
+                "detail": detail,
+            }
+
     def handle(self, operation: str, data: dict) -> dict:
         handlers = {
             "workspace-create": self.workspaces.create,
@@ -435,7 +488,7 @@ class Workflow:
                 return self.session_ended(data["session"], deleted=data["deleted"])
             case "cleanup":
                 return self.cleanup(data["id"], data["session"])
-        with self.transaction() as db:
+        with self.store._conn() as db, db:
             match operation:
                 case "active":
                     rows = db.execute(

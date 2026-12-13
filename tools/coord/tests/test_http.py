@@ -37,6 +37,8 @@ class CoordHttpTest(unittest.TestCase):
     def test_event_stream_requires_a_panel_session(self):
         status, _, _ = self.request("GET", "/api/events?workspace=test")
         self.assertEqual(status, 401)
+        status, _, _ = self.request("GET", "/api/activity")
+        self.assertEqual(status, 401)
         status, headers, body = self.request("GET", "/?code=test-bootstrap")
         self.assertEqual((status, body), (302, b""))
         self.assertEqual(headers["Location"], "/")
