@@ -40,7 +40,14 @@
   <select id="activity-view" aria-label="Представление команды"></select>
   <div class="activity-columns">
     <section class="activity-card activity-list" aria-labelledby="activity-list-title">
-      <h2 id="activity-list-title">Задачи</h2>
+      <div class="activity-list-heading">
+        <h2 id="activity-list-title">Задачи</h2>
+        <select id="decision-kind" aria-label="Вид решения" hidden>
+          <option value="decisions">По задачам</option>
+          <option value="architecture">По проекту</option>
+          <option value="experience">Опыт команды</option>
+        </select>
+      </div>
       <ul id="activity-tasks" class="activity-tasks">
         <li class="activity-placeholder">Загружаем задачи…</li>
       </ul>
