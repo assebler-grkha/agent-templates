@@ -500,6 +500,22 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         execute: (_, context) => tool("list", {}, context),
       });
       editor.add({
+        name: "schedule",
+        description: "Посмотреть очередь Coord и число доступных исполнителей. Координатор может задать лимиты, изменить приоритет ожидающей задачи, поставить её или свою очередь на паузу и возобновить запуск. Глубина 1 соответствует задачам координатора. null снимает лимит.",
+        options: toolOptions,
+        input: input({
+          action: { ...string, enum: ["status", "configure", "pause", "resume", "prioritize"] },
+          max_parallel: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
+          max_depth: { anyOf: [{ type: "integer", minimum: 0 }, { type: "null" }] },
+          task_id: string,
+          priority: { type: "integer", minimum: -10, maximum: 10 },
+        }, []),
+        execute: (args, context) => {
+          if (context.agent !== "coord-coordinator") throw new Error("Очередью управляет координатор.");
+          return messageTool("schedule", args as object, context);
+        },
+      });
+      editor.add({
         name: "send", description: "Отправить прямое сообщение в coordinator или по ID задачи из coord_recipients. Для результата используй coord_report.",
         options: toolOptions,
         input: input({ to: { ...string, maxLength: 128 }, text: { ...string, maxLength: 4096 } }, ["to", "text"]),
