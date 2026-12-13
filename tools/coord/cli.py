@@ -13,6 +13,10 @@ import coordd
 from core import resolve_db_path, ensure_schema, backup_db, connect
 
 
+def public_runtime(runtime: dict) -> dict:
+    return {key: runtime[key] for key in ("pid", "port", "db", "started_at", "workflow_protocol") if key in runtime}
+
+
 def cmd_doctor() -> int:
     rt = coordd.read_runtime()
     db = resolve_db_path()
@@ -41,7 +45,7 @@ def cmd_doctor() -> int:
         print("journal_mode:", jm)
     finally:
         conn.close()
-    print("daemon:", rt if rt else "not running")
+    print("daemon:", public_runtime(rt) if rt else "not running")
     if rt:
         import urllib.request
 
@@ -57,8 +61,12 @@ def cmd_doctor() -> int:
 
 
 def cmd_start() -> int:
-    rt = coordd.ensure_daemon()
-    print(json.dumps(rt, indent=2))
+    try:
+        rt = coordd.ensure_daemon()
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(json.dumps(public_runtime(rt), indent=2))
     return 0
 
 
@@ -89,7 +97,7 @@ def cmd_stop() -> int:
 
 def cmd_status() -> int:
     rt = coordd.read_runtime()
-    print(json.dumps(rt or {"daemon": "not running"}, indent=2))
+    print(json.dumps(public_runtime(rt) if rt else {"daemon": "not running"}, indent=2))
     return 0
 
 

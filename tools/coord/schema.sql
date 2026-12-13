@@ -53,6 +53,33 @@ CREATE TABLE IF NOT EXISTS coord_tasks (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS coord_workspaces (
+    id TEXT PRIMARY KEY,
+    coordinator TEXT NOT NULL,
+    coordinator_directory TEXT,
+    request_key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    name_key TEXT NOT NULL,
+    directory TEXT NOT NULL UNIQUE,
+    git_dir TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    base TEXT NOT NULL,
+    base_commit TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (coordinator, request_key)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS coord_workspace_name
+    ON coord_workspaces(coordinator, git_dir, name_key) WHERE status <> 'removed';
+
+CREATE TABLE IF NOT EXISTS coord_workspace_create_requests (
+    coordinator TEXT NOT NULL,
+    request_key TEXT NOT NULL,
+    workspace_id TEXT NOT NULL REFERENCES coord_workspaces(id),
+    PRIMARY KEY (coordinator, request_key)
+);
+
 CREATE TABLE IF NOT EXISTS coord_workflow_tasks (
     id TEXT PRIMARY KEY,
     request_key TEXT NOT NULL UNIQUE,
@@ -60,6 +87,7 @@ CREATE TABLE IF NOT EXISTS coord_workflow_tasks (
     requester TEXT NOT NULL,
     coordinator_directory TEXT NOT NULL,
     parent_id TEXT REFERENCES coord_workflow_tasks(id),
+    workspace_id TEXT REFERENCES coord_workspaces(id),
     role TEXT NOT NULL,
     title TEXT NOT NULL,
     brief TEXT NOT NULL,
@@ -74,6 +102,7 @@ CREATE TABLE IF NOT EXISTS coord_workflow_tasks (
     status TEXT NOT NULL,
     session_id TEXT UNIQUE,
     initial_sent INTEGER NOT NULL DEFAULT 0,
+    revision INTEGER NOT NULL DEFAULT 1,
     report TEXT,
     error TEXT,
     created_at TEXT NOT NULL

@@ -12,8 +12,10 @@ const python = promisify(execFile);
 
 type ToolContext = { sessionID: string; agent: string; messageID: string; id: string };
 type Task = { id: string; title: string; status: string; directory: string; role: string;
-  requester: string; session_id: string | null; brief: string; managed: number };
+  requester: string; session_id: string | null; brief: string; managed: number; revision: number };
 type Notice = { id: string; task_id: string; recipient: string; text: string };
+type Workspace = { id: string; directory: string; status: string };
+type RecoveryCandidate = { id: string; name: string; coordinator: string };
 
 function openCodeID(prefix: "ses" | "msg", key: string) {
   return `${prefix}_${createHash("sha256").update(key).digest("hex").slice(0, 26)}`;
@@ -21,6 +23,18 @@ function openCodeID(prefix: "ses" | "msg", key: string) {
 
 function marker(task: Task) {
   return `Coord ${task.id} · ${task.title}`;
+}
+
+function missingSession(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  return ("_tag" in error && (error._tag === "SessionNotFoundError" || error._tag === "Session.NotFoundError")) ||
+    ("status" in error && error.status === 404) ||
+    ("statusCode" in error && error.statusCode === 404) ||
+    ("cause" in error && error.cause !== error && missingSession(error.cause));
+}
+
+function sessionBusy(time: { busy?: number; idle?: number }) {
+  return time.busy !== undefined && (time.idle === undefined || time.idle < time.busy);
 }
 
 const plugin: Parameters<typeof Plugin.define>[0] = {
@@ -35,10 +49,13 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
     let currentTick: Promise<void> | undefined;
     let startDaemon: Promise<unknown> | undefined;
     let daemonWasReady = false;
+    let reconciledAt = 0;
+    const lifetime = new AbortController();
 
     async function request<T>(operation: string, input: object = {}, start = false): Promise<T> {
       async function send() {
-        const runtime = JSON.parse(await readFile(runtimeFile, "utf8")) as { port: number; token: string };
+        const runtime = JSON.parse(await readFile(runtimeFile, "utf8")) as { port: number; token: string; workflow_protocol?: number };
+        if (runtime.workflow_protocol !== 4) throw new Error("Установленная служба Coord требует обновления протокола.");
         return fetch(`http://127.0.0.1:${runtime.port}/opencode/${operation}`, {
           method: "POST",
           headers: { Authorization: `Bearer ${runtime.token}`, "Content-Type": "application/json" },
@@ -96,20 +113,60 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       const brief = JSON.parse(task.brief) as { description: string; context: string; rules: string; acceptance: string };
       await ctx.session.prompt({
         sessionID: task.session_id,
-        id: openCodeID("msg", task.id),
+        id: openCodeID("msg", task.revision === 1 ? task.id : `${task.id}:${task.revision}`),
         delivery: "queue",
         resume: true,
         text: [
-          `Задача Coord ${task.id} · ${task.title}`,
+          `Задача Coord ${task.id} · ${task.title} · revision ${task.revision}`,
           `Рабочая директория: ${task.directory}`,
           `Постановка:\n${brief.description}`,
           `Контекст:\n${brief.context}`,
           `Ограничения:\n${brief.rules}`,
           `Критерии приёмки:\n${brief.acceptance}`,
-          `Передай результат через coord_report с id ${task.id}.`,
+          `Передай результат через coord_report с id ${task.id} и revision ${task.revision}.`,
         ].join("\n\n"),
       });
-      await request("started", { id: task.id });
+      await request("started", { id: task.id, revision: task.revision });
+    }
+
+    async function stopSessionTree(sessionID: string, signal: AbortSignal) {
+      await ctx.session.interrupt({ sessionID, resume: false }, { signal });
+      let cursor: string | undefined;
+      do {
+        const children = await ctx.session.list({ parentID: sessionID, limit: 50, cursor }, { signal });
+        for (const child of children.data) {
+          await stopSessionTree(child.id, signal).catch((error: unknown) => {
+            if (!missingSession(error)) throw error;
+          });
+        }
+        cursor = children.cursor.next ?? undefined;
+      } while (cursor);
+      await ctx.session.wait({ sessionID }, { signal });
+    }
+
+    async function reconcile() {
+      const { tasks } = await request<{ tasks: Task[] }>("active");
+      const checkExistence = Date.now() - reconciledAt >= 15_000;
+      for (const task of tasks) {
+        if (!task.session_id || (task.status !== "stopping" && !checkExistence)) continue;
+        try {
+          // Check the assigned session separately so a missing descendant cannot release its parent's reservation.
+          await ctx.session.get({ sessionID: task.session_id });
+        } catch (error) {
+          if (missingSession(error)) await request("session-ended", { session: task.session_id, deleted: true });
+          else console.warn(`[Coord] ${task.id}: ${String(error)}`);
+          continue;
+        }
+        if (task.status !== "stopping") continue;
+        try {
+          const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(5_000)]);
+          await stopSessionTree(task.session_id, signal);
+          await request("stopped", { id: task.id, session: task.session_id, revision: task.revision });
+        } catch (error) {
+          console.warn(`[Coord] ${task.id}: ${String(error)}`);
+        }
+      }
+      if (checkExistence) reconciledAt = Date.now();
     }
 
     async function tick() {
@@ -137,6 +194,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           await request("defer", { id: notice.id });
         }
       }
+      await reconcile();
     }
 
     function schedule() {
@@ -164,7 +222,36 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       return tasks.find((task) => task.id === id);
     }
 
+    async function checkWorkspaceIdle(directory: string) {
+      let cursor: string | undefined;
+      do {
+        const page = await ctx.session.list({ directory, cursor, limit: 50 });
+        if (page.data.some((session) => sessionBusy(session.time))) {
+          throw new Error("В рабочем пространстве ещё выполняется сессия OpenCode.");
+        }
+        cursor = page.cursor.next ?? undefined;
+      } while (cursor);
+    }
+
+    async function recoveryCandidates(context: ToolContext) {
+      const { candidates } = await request<{ candidates: RecoveryCandidate[] }>(
+        "workspace-candidates", { session: context.sessionID, agent: context.agent }, true,
+      );
+      return candidates;
+    }
+
+    async function coordinatorDeleted(sessionID: string) {
+      try {
+        await ctx.session.get({ sessionID });
+        return false;
+      } catch (error) {
+        if (missingSession(error)) return true;
+        throw error;
+      }
+    }
+
     const string = { type: "string" } as const;
+    const revision = { type: "integer", minimum: 1 } as const;
     const input = (properties: object, required: string[]) => ({
       type: "object" as const, properties, required, additionalProperties: false,
     });
@@ -172,12 +259,63 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
     await ctx.tool.transform((editor) => {
       editor.namespace({ name: "coord", description: "Делегирование задач основным агентам OpenCode" });
       editor.add({
-        name: "create", description: "Поставить задачу и автоматически запустить основную сессию.",
+        name: "create", description: "Поставить задачу и запустить основную сессию. Укажите рабочую директорию или ID пространства Coord.",
         options: toolOptions,
         input: input({ role: { type: "string", enum: roles }, title: string, description: string,
-          context: string, rules: string, acceptance: string, directory: string,
-          worktree: { type: "boolean" }, base: string }, ["role", "title", "description", "acceptance", "directory"]),
+          context: string, rules: string, acceptance: string, directory: string, workspace_id: string,
+          worktree: { type: "boolean" }, base: string }, ["role", "title", "description", "acceptance"]),
         execute: (args, context) => tool("create", args as object, context),
+      });
+      editor.add({
+        name: "workspace_create", description: "Создать именованное рабочее пространство Coord для последовательных задач. Укажите каталог репозитория и при необходимости базовую ветку, например refs/heads/main.",
+        options: toolOptions, input: input({ name: string, directory: string, base: string }, ["name", "directory"]),
+        execute: (args, context) => tool("workspace-create", args as object, context),
+      });
+      editor.add({
+        name: "workspace_list", description: "Показать пространства, незакрытые задачи и процессы удалённых координаторов, доступные для восстановления.",
+        options: toolOptions, input: input({}, []),
+        execute: async (_, context) => {
+          const { workspaces } = await request<{ workspaces: Workspace[] }>(
+            "workspace-list", { session: context.sessionID, agent: context.agent }, true,
+          );
+          const candidates = await recoveryCandidates(context);
+          const owners = [...new Set(candidates.map((candidate) => candidate.coordinator))];
+          const checks = await Promise.allSettled(owners.map(coordinatorDeleted));
+          const deleted = new Set(owners.filter((_, index) => {
+            const check = checks[index];
+            return check.status === "fulfilled" && check.value;
+          }));
+          return { content: JSON.stringify({ workspaces, recoverable: candidates.filter(
+            (candidate) => deleted.has(candidate.coordinator),
+          ) }) };
+        },
+      });
+      editor.add({
+        name: "workspace_recover", description: "Принять пространства и задачи удалённого координатора в текущем проекте. ID прежней сессии берите из recoverable в coord_workspace_list.",
+        options: toolOptions, input: input({ owner_session: string }, ["owner_session"]),
+        execute: async (args, context) => {
+          const { owner_session } = args as { owner_session: string };
+          const candidates = await recoveryCandidates(context);
+          if (!candidates.some((candidate) => candidate.coordinator === owner_session) ||
+              !await coordinatorDeleted(owner_session)) {
+            throw new Error("Координатор ещё существует или его пространства недоступны для восстановления в этом проекте.");
+          }
+          return tool("workspace-recover", { owner_session }, context);
+        },
+      });
+      editor.add({
+        name: "workspace_remove", description: "Удалить рабочее пространство Coord после завершения задач и интеграции ветки. Coord сохранит каталог с локальными файлами или неинтегрированными коммитами.",
+        options: toolOptions, input: input({ id: string }, ["id"]),
+        execute: async (args, context) => {
+          const { id } = args as { id: string };
+          if (context.agent !== "coord-coordinator") throw new Error("Рабочие пространства закрывает координатор.");
+          const { workspaces } = await request<{ workspaces: Workspace[] }>(
+            "workspace-list", { session: context.sessionID, agent: context.agent }, true,
+          );
+          const workspace = workspaces.find((candidate) => candidate.id === id);
+          if (workspace?.status === "ready") await checkWorkspaceIdle(workspace.directory);
+          return tool("workspace-remove", { id }, context);
+        },
       });
       editor.add({
         name: "list", description: "Посмотреть связанные задачи, сессии, отчёты и рабочие места.",
@@ -187,19 +325,20 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       editor.add({
         name: "report", description: "Сдать результат или передать блокер либо вопрос по назначенной задаче.",
         options: toolOptions,
-        input: input({ id: string, kind: { type: "string", enum: ["result", "blocked", "question"] }, text: string }, ["id", "kind", "text"]),
+        input: input({ id: string, revision, kind: { type: "string", enum: ["result", "blocked", "question"] }, text: string }, ["id", "revision", "kind", "text"]),
         execute: (args, context) => tool("report", args as object, context),
       });
       editor.add({
         name: "decide", description: "Принять результат, вернуть на доработку, отменить или повторить неудачный запуск.",
         options: toolOptions,
-        input: input({ id: string, action: { type: "string", enum: ["accept", "revise", "cancel", "retry"] }, text: string }, ["id", "action"]),
+        input: input({ id: string, revision, action: { type: "string", enum: ["accept", "revise", "cancel", "retry"] }, text: string }, ["id", "revision", "action"]),
         execute: async (args, context) => {
-          const decision = args as { id: string; action: string };
-          if (decision.action === "accept" || decision.action === "cancel") {
+          const decision = args as { id: string; action: string; revision: number };
+          if (decision.action === "accept") {
             const task = await taskFor(context.sessionID, decision.id);
             if (task?.session_id && task.status === "reported") {
-              await ctx.session.wait({ sessionID: task.session_id }, { signal: context.signal });
+              await ctx.session.wait({ sessionID: task.session_id }, { signal: context.signal })
+                .catch((error: unknown) => { if (!missingSession(error)) throw error; });
             }
           }
           return tool("decide", decision, context);
@@ -213,8 +352,12 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           const taskID = (args as { id: string }).id;
           const task = await taskFor(context.sessionID, taskID);
           if (task?.session_id) {
-            const session = await ctx.session.get({ sessionID: task.session_id });
-            if (session.time.busy) throw new Error("Сессия ещё выполняется. Дождись завершения хода.");
+            const session = await ctx.session.get({ sessionID: task.session_id }).catch((error: unknown) => {
+              if (!missingSession(error)) throw error;
+            });
+            if (session && sessionBusy(session.time)) {
+              throw new Error("Сессия ещё выполняется. Дождись завершения хода.");
+            }
           }
           return tool("cleanup", { id: taskID }, context);
         },
@@ -222,8 +365,22 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
     });
 
     const interval = setInterval(schedule, 2_000);
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({
+          types: ["session.deleted", "session.execution.failed"], signal: lifetime.signal,
+        })) {
+          await request("session-ended", { session: event.data.sessionID, deleted: event.type === "session.deleted" })
+            .then(schedule, (error: unknown) => {
+              if (daemonWasReady) console.warn(`[Coord] Session event: ${String(error)}`);
+            });
+        }
+      } catch (error) {
+        if (active) console.warn(`[Coord] Session events: ${String(error)}`);
+      }
+    })();
     schedule();
-    return () => { active = false; clearInterval(interval); };
+    return () => { active = false; lifetime.abort(); clearInterval(interval); };
   },
 };
 

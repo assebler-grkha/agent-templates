@@ -47,6 +47,8 @@ class WorkflowTest(unittest.TestCase):
         agent="coord-coordinator",
         **fields,
     ):
+        if "workspace_id" not in fields:
+            fields.setdefault("directory", str(self.repo))
         return self.flow.create(
             dict(
                 key=key,
@@ -56,7 +58,6 @@ class WorkflowTest(unittest.TestCase):
                 title="Test",
                 description="Run task",
                 acceptance="Return result",
-                directory=str(self.repo),
                 origin=str(self.repo),
                 **fields,
             )
@@ -68,12 +69,13 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(
             self.flow.dispatch(str(self.repo))["task"]["session_id"], session
         )
-        self.flow.started(task["id"])
+        self.flow.started(task["id"], task["revision"])
 
     def report(self, task, session):
         return self.flow.report(
             dict(
                 id=task["id"],
+                revision=task["revision"],
                 session=session,
                 agent=task["role"],
                 kind="result",
@@ -119,13 +121,23 @@ class WorkflowTest(unittest.TestCase):
         self.flow.decide(
             dict(
                 id=child["id"],
+                revision=1,
                 session="reviewer",
                 action="revise",
                 text="More evidence",
             )
         )
+        with self.assertRaises(Conflict):
+            self.report(child, "researcher")
+        child = {**child, "revision": 2}
         self.assertEqual(self.report(child, "researcher")["session_id"], "researcher")
-        self.flow.decide(dict(id=child["id"], session="reviewer", action="accept"))
+        with self.assertRaises(Conflict):
+            self.flow.decide(
+                dict(id=child["id"], revision=1, session="reviewer", action="accept")
+            )
+        self.flow.decide(
+            dict(id=child["id"], revision=2, session="reviewer", action="accept")
+        )
         self.assertEqual(self.report(parent, "reviewer")["status"], "reported")
 
     def test_cleanup_refuses_unmerged_commits_then_cleans_safely(self):
@@ -135,7 +147,9 @@ class WorkflowTest(unittest.TestCase):
         (path / "tracked").write_text("updated\n", encoding="utf-8")
         self.git(path, "commit", "-am", "work")
         self.report(task, "worker")
-        self.flow.decide(dict(id=task["id"], session="coordinator", action="accept"))
+        self.flow.decide(
+            dict(id=task["id"], revision=1, session="coordinator", action="accept")
+        )
         with self.assertRaises(Conflict):
             self.flow.cleanup(task["id"], "coordinator")
         self.git(self.repo, "merge", "--ff-only", task["branch"])
@@ -162,3 +176,175 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(
             self.flow.dispatch(str(self.repo))["task"]["session_id"], "retained"
         )
+
+    def test_running_cancellation_waits_for_confirmed_stop(self):
+        task = self.create("first")
+        self.start(task, "worker")
+        decision = dict(
+            id=task["id"], revision=1, session="coordinator", action="cancel"
+        )
+        self.assertEqual(self.flow.decide(decision)["status"], "stopping")
+        with self.assertRaises(Conflict):
+            self.create("second")
+        self.flow.stopped(dict(id=task["id"], revision=1, session="worker"))
+        self.assertEqual(self.create("second")["status"], "queued")
+
+    def test_deleted_session_releases_checkout(self):
+        task = self.create("first")
+        self.start(task, "worker")
+        self.assertEqual(
+            self.flow.session_ended("worker", deleted=True)["task"]["status"],
+            "cancelled",
+        )
+        self.assertEqual(self.create("second")["status"], "queued")
+
+    def test_workspace_is_reused_and_cannot_be_removed_while_reserved(self):
+        actor = dict(
+            session="coordinator", agent="coord-coordinator", origin=str(self.repo)
+        )
+        request = dict(**actor, key="open", directory=str(self.repo), name="Release")
+        workspace = self.flow.handle("workspace-create", request)
+        self.assertEqual(workspace["status"], "ready")
+        self.assertEqual(
+            self.git(workspace["directory"], "symbolic-ref", "HEAD"),
+            workspace["branch"],
+        )
+        repeated = self.flow.handle(
+            "workspace-create", {**request, "key": "again", "name": "release"}
+        )
+        self.assertEqual(repeated["id"], workspace["id"])
+        task = self.create("first", workspace_id=workspace["id"])
+        self.assertEqual(task["workspace_id"], workspace["id"])
+        self.assertEqual(task["directory"], workspace["directory"])
+        with self.assertRaises(Forbidden):
+            self.create("foreign", session="other", directory=workspace["directory"])
+        with self.assertRaises(Conflict):
+            self.flow.handle("workspace-remove", {**actor, "id": workspace["id"]})
+        inventory = self.flow.handle("workspace-list", actor)["workspaces"]
+        self.assertEqual(inventory[0]["active_tasks"][0]["id"], task["id"])
+        self.flow.decide(
+            dict(id=task["id"], session="coordinator", revision=1, action="cancel")
+        )
+        next_task = self.create("second", directory=workspace["directory"])
+        self.assertEqual(next_task["workspace_id"], workspace["id"])
+        self.flow.decide(
+            dict(id=next_task["id"], session="coordinator", revision=1, action="cancel")
+        )
+        (Path(workspace["directory"]) / "local.txt").touch()
+        with self.assertRaises(Conflict):
+            self.flow.handle("workspace-remove", {**actor, "id": workspace["id"]})
+        (Path(workspace["directory"]) / "local.txt").unlink()
+        removed = self.flow.handle("workspace-remove", {**actor, "id": workspace["id"]})
+        self.assertEqual(removed["status"], "removed")
+        self.assertEqual(self.flow.handle("workspace-list", actor)["workspaces"], [])
+        self.assertFalse(Path(workspace["directory"]).exists())
+        replay = self.flow.handle(
+            "workspace-create", {**request, "key": "again", "name": "release"}
+        )
+        self.assertEqual((replay["id"], replay["status"]), (workspace["id"], "removed"))
+        self.assertFalse(Path(workspace["directory"]).exists())
+
+    def test_workspace_removal_uses_the_selected_base_branch(self):
+        actor = dict(
+            session="coordinator", agent="coord-coordinator", origin=str(self.repo)
+        )
+        self.git(self.repo, "branch", "release")
+        workspace = self.flow.handle(
+            "workspace-create",
+            dict(
+                **actor,
+                key="release",
+                directory=str(self.repo),
+                name="Release",
+                base="refs/heads/release",
+            ),
+        )
+        self.git(
+            workspace["directory"], "commit", "--allow-empty", "-m", "release work"
+        )
+        with self.assertRaises(Conflict):
+            self.flow.handle("workspace-remove", {**actor, "id": workspace["id"]})
+        self.git(self.repo, "branch", "-f", "release", workspace["branch"])
+        self.flow.handle("workspace-remove", {**actor, "id": workspace["id"]})
+        self.assertFalse(Path(workspace["directory"]).exists())
+        self.assertNotIn(
+            workspace["branch"],
+            self.git(self.repo, "for-each-ref", "--format=%(refname)"),
+        )
+
+    def test_nested_checkout_cannot_bypass_workspace_ownership(self):
+        actor = dict(
+            session="coordinator", agent="coord-coordinator", origin=str(self.repo)
+        )
+        workspace = self.flow.handle(
+            "workspace-create",
+            dict(**actor, key="open", directory=str(self.repo), name="Release"),
+        )
+        nested = Path(workspace["directory"]) / "nested"
+        nested.mkdir()
+        self.git(nested, "init", "-b", "main")
+        with self.assertRaises(Forbidden):
+            self.create("foreign", session="other", directory=str(nested))
+        with self.assertRaises(Conflict):
+            self.create("nested", directory=str(nested))
+
+    def test_workspace_recovery_transfers_tasks_and_undelivered_reports_in_its_project(
+        self,
+    ):
+        actor = dict(
+            session="coordinator", agent="coord-coordinator", origin=str(self.repo)
+        )
+        workspace = self.flow.handle(
+            "workspace-create",
+            dict(**actor, key="open", directory=str(self.repo), name="Release"),
+        )
+        task = self.create("work", workspace_id=workspace["id"])
+        self.start(task, "worker")
+        self.report(task, "worker")
+        replacement = dict(
+            session="replacement",
+            agent=actor["agent"],
+            origin=actor["origin"],
+            owner_session=actor["session"],
+        )
+        other_dir = self.repo.parent
+        self.assertEqual(
+            self.flow.handle(
+                "workspace-candidates", {**replacement, "origin": str(other_dir)}
+            )["candidates"],
+            [],
+        )
+        candidates = self.flow.handle("workspace-candidates", replacement)["candidates"]
+        self.assertEqual(candidates[0]["id"], workspace["id"])
+        result = self.flow.handle("workspace-recover", replacement)
+        self.assertEqual(result, {"workspace_ids": [workspace["id"]], "task_count": 1})
+        self.assertEqual(self.flow.handle("workspace-list", actor)["workspaces"], [])
+        recovered = self.flow.handle("list", replacement)["tasks"][0]
+        self.assertEqual(
+            (recovered["coordinator"], recovered["requester"]),
+            ("replacement", "replacement"),
+        )
+        notices = self.flow.handle("notifications", replacement)["notifications"]
+        self.assertTrue(
+            any(
+                notice["recipient"] == "replacement" and notice["task_id"] == task["id"]
+                for notice in notices
+            )
+        )
+        self.flow.decide(
+            dict(id=task["id"], session="replacement", revision=1, action="accept")
+        )
+        self.flow.handle("workspace-remove", {**replacement, "id": workspace["id"]})
+        self.assertFalse(Path(workspace["directory"]).exists())
+
+    def test_legacy_task_cleanup_protects_checkout_reused_by_another_task(self):
+        task = self.create("legacy", worktree=True)
+        self.start(task, "worker")
+        self.report(task, "worker")
+        self.flow.decide(
+            dict(id=task["id"], session="coordinator", revision=1, action="accept")
+        )
+        self.create("next", directory=task["directory"])
+        with self.assertRaises(Conflict):
+            self.flow.cleanup(task["id"], "coordinator")
+        self.assertTrue(Path(task["directory"]).exists())

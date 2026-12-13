@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import hashlib
-import os
+import json
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
 from core import Conflict, Forbidden, Invalid, NotFound, Store, iso_now, new_id, now_ts
+from workspaces import WorkspaceManager, active_checkout_tasks, workspace_for_task
+from worktrees import allocation, canonical, checkout, prepare_worktree, remove_worktree
 
 # A test runner may generate files even when its task is verification only.
 ROLES = {
@@ -21,30 +22,11 @@ ROLES = {
 }
 
 
-def canonical(path: str | Path) -> str:
-    return os.path.normcase(str(Path(path).resolve()))
-
-
-def git(
-    directory: str, *args: str, check: bool = True
-) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(
-        ["git", "-C", directory, *args],
-        capture_output=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-        check=False,
-    )
-    if check and result.returncode:
-        raise Conflict(result.stderr.strip() or f"Git failed ({result.returncode})")
-    return result
-
-
 class Workflow:
     def __init__(self, store: Store, worktrees: Path) -> None:
         self.store = store
         self.worktrees = worktrees
+        self.workspaces = WorkspaceManager(worktrees, self.transaction)
 
     @contextmanager
     def transaction(self) -> Iterator:
@@ -60,6 +42,23 @@ class Workflow:
         if row is None:
             raise NotFound("Coord task not found")
         return dict(row)
+
+    @staticmethod
+    def check_revision(task: dict, revision: int) -> None:
+        if revision != task["revision"]:
+            raise Conflict(
+                f"Task is now on revision {task['revision']}. Read the current task before acting."
+            )
+
+    @staticmethod
+    def has_open_children(db, task_id: str) -> bool:
+        return (
+            db.execute(
+                "SELECT 1 FROM coord_workflow_tasks WHERE parent_id = ? AND status NOT IN ('accepted','cancelled')",
+                (task_id,),
+            ).fetchone()
+            is not None
+        )
 
     def create(self, data: dict) -> dict:
         role = data.get("role")
@@ -97,55 +96,30 @@ class Workflow:
                 )
             if parent and parent["role"] == role:
                 raise Invalid("Delegate to a different Coord role")
-            source = Path(data["directory"])
-            if not source.is_absolute() or not source.is_dir():
-                raise Invalid("Provide an existing absolute working directory")
-            directory = canonical(source)
-            repository = canonical(
-                git(directory, "rev-parse", "--show-toplevel").stdout.strip()
-            )
-            git_dir = canonical(
-                git(
-                    directory, "rev-parse", "--path-format=absolute", "--git-common-dir"
-                ).stdout.strip()
+            coordinator = parent["coordinator"] if parent else requester
+            directory, repository, git_dir, branch, workspace_id = workspace_for_task(
+                db, data, coordinator
             )
             if parent and parent["git_dir"] != git_dir:
                 raise Forbidden("A delegated task must stay in the same Git repository")
-            branch = git(
-                directory, "symbolic-ref", "-q", "HEAD", check=False
-            ).stdout.strip()
             if not branch and (mode or writable):
                 raise Conflict("Choose a checkout on a local branch")
             base = data.get("base") or branch
             task_id = new_id("task")
             base_commit = None
             if mode:
-                if not base.startswith("refs/heads/"):
-                    raise Invalid(
-                        "The worktree base must be a local branch (refs/heads/...)"
-                    )
-                base_commit = git(
-                    repository,
-                    "rev-parse",
-                    "--verify",
-                    "--end-of-options",
-                    f"{base}^{{commit}}",
-                ).stdout.strip()
-                branch = f"refs/heads/coord/{task_id}"
-                directory = canonical(self.worktrees / task_id)
+                directory, branch, base_commit = allocation(
+                    self.worktrees, task_id, repository, base
+                )
+                workspace_id = None
             else:
-                active = db.execute(
-                    """SELECT id FROM coord_workflow_tasks WHERE git_dir = ?
-                       AND status NOT IN ('accepted', 'cancelled')
-                       AND (repository = ? OR (branch <> '' AND branch = ?))
-                       AND (writable OR ?) LIMIT 1""",
-                    (git_dir, repository, branch, writable),
-                ).fetchone()
+                active = active_checkout_tasks(
+                    db, repository, git_dir, branch, writable
+                )
                 if active:
                     raise Conflict(
-                        f"Checkout or branch is reserved by {active['id']}. Choose a separate worktree."
+                        f"Checkout or branch is reserved by {active[0]['id']}. Choose a separate worktree."
                     )
-            coordinator = parent["coordinator"] if parent else requester
             coord_dir = (
                 parent["coordinator_directory"] if parent else canonical(data["origin"])
             )
@@ -158,10 +132,10 @@ class Workflow:
             )
             db.execute(
                 """INSERT INTO coord_workflow_tasks
-                   (id, request_key, coordinator, requester, coordinator_directory, parent_id,
+                   (id, request_key, coordinator, requester, coordinator_directory, parent_id, workspace_id,
                     role, title, brief, repository, directory, git_dir, branch, base, base_commit, managed,
                     writable, status, created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     task_id,
                     data["key"],
@@ -169,6 +143,7 @@ class Workflow:
                     requester,
                     coord_dir,
                     parent["id"] if parent else None,
+                    workspace_id,
                     role,
                     title,
                     brief,
@@ -186,24 +161,6 @@ class Workflow:
             )
             return self.task(db, task_id)
 
-    def prepare_worktree(self, task: dict) -> None:
-        directory, branch, git_dir, commit = (
-            task[field] for field in ("directory", "branch", "git_dir", "base_commit")
-        )
-        if Path(directory).exists():
-            return
-        self.worktrees.mkdir(parents=True, exist_ok=True)
-        existing = git(
-            git_dir, "rev-parse", "--verify", "--end-of-options", branch, check=False
-        )
-        short = branch.removeprefix("refs/heads/")
-        if existing.returncode:
-            git(git_dir, "worktree", "add", "-b", short, directory, commit)
-            return
-        if existing.stdout.strip() != commit:
-            raise Conflict("The reserved Coord branch moved before its session opened")
-        git(git_dir, "worktree", "add", directory, short)
-
     def dispatch(self, origin: str) -> dict:
         with self.transaction() as db:
             row = db.execute(
@@ -218,27 +175,11 @@ class Workflow:
             if task["status"] == "queued":
                 try:
                     if task["managed"]:
-                        self.prepare_worktree(task)
-                    head = git(
-                        task["directory"], "symbolic-ref", "-q", "HEAD", check=False
-                    ).stdout.strip()
-                    checkout = canonical(
-                        git(
-                            task["directory"], "rev-parse", "--show-toplevel"
-                        ).stdout.strip()
-                    )
-                    git_dir = canonical(
-                        git(
-                            task["directory"],
-                            "rev-parse",
-                            "--path-format=absolute",
-                            "--git-common-dir",
-                        ).stdout.strip()
-                    )
-                    if (
-                        head != task["branch"]
-                        or checkout != task["repository"]
-                        or git_dir != task["git_dir"]
+                        prepare_worktree(self.worktrees, task)
+                    if checkout(task["directory"]) != (
+                        task["repository"],
+                        task["git_dir"],
+                        task["branch"],
                     ):
                         raise Conflict(
                             "The selected checkout or branch changed before dispatch"
@@ -303,19 +244,65 @@ class Workflow:
                 self.fail(db, task, message)
             return self.task(db, task_id)
 
-    def started(self, task_id: str) -> dict:
+    def started(self, task_id: str, revision: int) -> dict:
         with self.transaction() as db:
             db.execute(
-                "UPDATE coord_workflow_tasks SET initial_sent = 1 WHERE id = ?",
-                (task_id,),
+                "UPDATE coord_workflow_tasks SET initial_sent = 1 WHERE id = ? AND revision = ?",
+                (task_id, revision),
             )
             return self.task(db, task_id)
+
+    def session_ended(self, session: str, *, deleted: bool) -> dict:
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT * FROM coord_workflow_tasks WHERE session_id = ?",
+                (session,),
+            ).fetchone()
+            if not row:
+                return {"task": None}
+            task = dict(row)
+            if task["status"] not in {"start", "running", "stopping", "failed"}:
+                return {"task": task}
+            if deleted and not self.has_open_children(db, task["id"]):
+                db.execute(
+                    "UPDATE coord_workflow_tasks SET status = 'cancelled', error = ? WHERE id = ?",
+                    ("The OpenCode session was deleted", task["id"]),
+                )
+                self.notify(
+                    db,
+                    task,
+                    f"Сессия {task['id']} удалена. Задача закрыта, резерв освобождён.",
+                )
+            elif task["status"] in {"start", "running"}:
+                self.fail(
+                    db,
+                    task,
+                    "The OpenCode session was deleted"
+                    if deleted
+                    else "The OpenCode turn failed",
+                )
+            return {"task": self.task(db, task["id"])}
+
+    def stopped(self, data: dict) -> dict:
+        with self.transaction() as db:
+            task = self.task(db, data["id"])
+            self.check_revision(task, data["revision"])
+            if task["status"] == "stopping" and task["session_id"] == data["session"]:
+                db.execute(
+                    "UPDATE coord_workflow_tasks SET status = 'cancelled' WHERE id = ?",
+                    (task["id"],),
+                )
+                self.notify(
+                    db, task, f"Исполнитель {task['id']} остановлен. Резерв освобождён."
+                )
+            return self.task(db, task["id"])
 
     def report(self, data: dict) -> dict:
         with self.transaction() as db:
             task = self.task(db, data["id"])
             if task["session_id"] != data["session"] or task["role"] != data["agent"]:
                 raise Forbidden("Only the assigned primary session can report")
+            self.check_revision(task, data["revision"])
             report = data["text"].strip()
             if task["status"] == "reported" and task["report"] == report:
                 return task
@@ -323,10 +310,7 @@ class Workflow:
                 raise Conflict("A running task and a report are required")
             kind = data["kind"]
             if kind == "result":
-                if db.execute(
-                    "SELECT 1 FROM coord_workflow_tasks WHERE parent_id = ? AND status NOT IN ('accepted','cancelled')",
-                    (task["id"],),
-                ).fetchone():
+                if self.has_open_children(db, task["id"]):
                     raise Conflict(
                         "Finish and accept or cancel delegated tasks before reporting the result"
                     )
@@ -337,7 +321,7 @@ class Workflow:
             self.notify(
                 db,
                 task,
-                f"{kind} · {task['id']} · {task['title']}\n{report}",
+                f"{kind} · {task['id']} · revision {task['revision']} · {task['title']}\n{report}",
                 data.get("key"),
             )
             return self.task(db, task["id"])
@@ -347,31 +331,33 @@ class Workflow:
             task = self.task(db, data["id"])
             if data["session"] not in {task["coordinator"], task["requester"]}:
                 raise Forbidden("Only the coordinator or requester can decide")
+            self.check_revision(task, data["revision"])
             action = data["action"]
             if action == "accept" and task["status"] == "accepted":
                 return task
             if action == "retry" and task["status"] == "failed":
                 target = "start" if task["session_id"] else "queued"
                 db.execute(
-                    "UPDATE coord_workflow_tasks SET status = ?, error = NULL WHERE id = ?",
+                    """UPDATE coord_workflow_tasks SET status = ?, error = NULL,
+                       revision = revision + initial_sent, initial_sent = 0 WHERE id = ?""",
                     (target, task["id"]),
                 )
                 return self.task(db, task["id"])
             if action == "cancel" and task["status"] in {
                 "queued",
+                "start",
+                "running",
+                "stopping",
                 "failed",
                 "reported",
             }:
-                if db.execute(
-                    "SELECT 1 FROM coord_workflow_tasks WHERE parent_id = ? AND status NOT IN ('accepted','cancelled')",
-                    (task["id"],),
-                ).fetchone():
+                if self.has_open_children(db, task["id"]):
                     raise Conflict(
                         "Close delegated tasks before cancelling their parent"
                     )
                 db.execute(
-                    "UPDATE coord_workflow_tasks SET status = 'cancelled' WHERE id = ?",
-                    (task["id"],),
+                    "UPDATE coord_workflow_tasks SET status = ? WHERE id = ?",
+                    ("stopping" if task["session_id"] else "cancelled", task["id"]),
                 )
                 return self.task(db, task["id"])
             if task["status"] != "reported":
@@ -385,7 +371,7 @@ class Workflow:
                 if not data.get("text", "").strip():
                     raise Invalid("Describe the revision")
                 db.execute(
-                    "UPDATE coord_workflow_tasks SET status = 'running', report = NULL WHERE id = ?",
+                    "UPDATE coord_workflow_tasks SET status = 'running', report = NULL, revision = revision + 1 WHERE id = ?",
                     (task["id"],),
                 )
                 db.execute(
@@ -394,7 +380,7 @@ class Workflow:
                         new_id("notice"),
                         task["id"],
                         task["session_id"],
-                        f"Доработка {task['id']}: {data['text']}",
+                        f"Доработка {task['id']} · revision {task['revision'] + 1}\n{data['text']}",
                     ),
                 )
             else:
@@ -410,52 +396,28 @@ class Workflow:
                 raise Conflict(
                     "Cleanup requires a closed task and a worktree created by Coord"
                 )
-            branch, base, directory, git_dir = (
-                task[field] for field in ("branch", "base", "directory", "git_dir")
+            active = active_checkout_tasks(
+                db, task["repository"], task["git_dir"], task["branch"]
             )
-            expected_branch = f"refs/heads/coord/{task_id}"
-            if branch != expected_branch or directory != canonical(
-                self.worktrees / task_id
-            ):
-                raise Conflict(
-                    "The worktree does not match the stored Coord allocation"
-                )
-            if not git(
-                git_dir, "show-ref", "--verify", "--quiet", branch, check=False
-            ).returncode:
-                if git(
-                    git_dir, "merge-base", "--is-ancestor", branch, base, check=False
-                ).returncode:
-                    raise Conflict(
-                        "Keep the worktree until its branch is integrated into the base"
-                    )
-            if Path(directory).exists():
-                if (
-                    git(
-                        directory, "symbolic-ref", "-q", "HEAD", check=False
-                    ).stdout.strip()
-                    != branch
-                ):
-                    raise Conflict("The managed checkout changed branches")
-                if git(
-                    directory,
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=all",
-                    "--ignored",
-                ).stdout.strip():
-                    raise Conflict("The worktree contains local files or changes")
-                git(git_dir, "worktree", "remove", directory)
-            if not git(
-                git_dir, "show-ref", "--verify", "--quiet", branch, check=False
-            ).returncode:
-                git(git_dir, "branch", "-d", branch.removeprefix("refs/heads/"))
+            if active:
+                raise Conflict(f"The worktree is reserved by {active[0]['id']}")
+            remove_worktree(self.worktrees, task)
             db.execute(
                 "UPDATE coord_workflow_tasks SET managed = 0 WHERE id = ?", (task_id,)
             )
             return self.task(db, task_id)
 
     def handle(self, operation: str, data: dict) -> dict:
+        if operation == "workspace-create":
+            return self.workspaces.create(data)
+        if operation == "workspace-list":
+            return self.workspaces.list(data)
+        if operation == "workspace-candidates":
+            return self.workspaces.recovery_candidates(data)
+        if operation == "workspace-recover":
+            return self.workspaces.recover(data)
+        if operation == "workspace-remove":
+            return self.workspaces.remove(data)
         if operation == "create":
             return self.create(data)
         if operation == "dispatch":
@@ -465,7 +427,11 @@ class Workflow:
         if operation == "failed":
             return self.failed(data["id"], data["message"])
         if operation == "started":
-            return self.started(data["id"])
+            return self.started(data["id"], data["revision"])
+        if operation == "session-ended":
+            return self.session_ended(data["session"], deleted=data["deleted"])
+        if operation == "stopped":
+            return self.stopped(data)
         if operation == "report":
             return self.report(data)
         if operation == "decide":
@@ -473,6 +439,13 @@ class Workflow:
         if operation == "cleanup":
             return self.cleanup(data["id"], data["session"])
         with self.transaction() as db:
+            if operation == "active":
+                rows = db.execute(
+                    """SELECT * FROM coord_workflow_tasks WHERE coordinator_directory = ?
+                                  AND session_id IS NOT NULL AND status IN ('start','running','stopping','failed','reported')""",
+                    (canonical(data["origin"]),),
+                )
+                return {"tasks": [dict(row) for row in rows]}
             if operation == "list":
                 rows = db.execute(
                     "SELECT * FROM coord_workflow_tasks WHERE coordinator = ? OR requester = ? OR session_id = ? ORDER BY created_at",

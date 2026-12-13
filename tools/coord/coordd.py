@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -32,7 +33,8 @@ LOG_FILE = RUNTIME_DIR / "coordd.log"
 PANEL_DIR = Path(__file__).resolve().parent / "panel"
 
 DEFAULT_PORT = int(os.environ.get("COORD_PORT", "7317"))
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "4"
+WORKFLOW_PROTOCOL = 4
 
 
 def log(msg: str) -> None:
@@ -97,6 +99,7 @@ class DaemonState:
             "panel_url": panel_url,
             "db": str(self.db_path),
             "started_at": self.started_at,
+            "workflow_protocol": WORKFLOW_PROTOCOL,
         }
         pending = RUNTIME_FILE.with_name(f"runtime-{os.getpid()}.tmp")
         fd = os.open(str(pending), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -163,18 +166,30 @@ def read_runtime() -> Optional[Dict[str, Any]]:
     return None
 
 
-def ensure_daemon() -> Dict[str, Any]:
+def compatible_runtime() -> Optional[Dict[str, Any]]:
     rt = read_runtime()
-    if rt:
-        try:
-            import urllib.request
+    if not rt:
+        return None
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{int(rt['port'])}/health", timeout=2.0) as response:
+            health = json.load(response)
+    except urllib.error.URLError:
+        return None
+    if not isinstance(health, dict) or health.get("workflow_protocol") != WORKFLOW_PROTOCOL:
+        raise RuntimeError("The running Coord daemon uses an incompatible protocol. Stop it and start the updated daemon.")
+    # A parallel starter can replace runtime.json before this health request completes.
+    current = read_runtime()
+    if not current or current.get("port") != rt.get("port") or health.get("pid") != current.get("pid") or current.get("workflow_protocol") != WORKFLOW_PROTOCOL:
+        raise RuntimeError("Coord runtime metadata does not match the running daemon.")
+    if Path(current["db"]).resolve() != resolve_db_path().resolve():
+        raise RuntimeError("The running Coord daemon uses another database. Restart it with the requested database.")
+    return current
 
-            req = urllib.request.Request(f"http://127.0.0.1:{rt['port']}/health")
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                if resp.status == 200:
-                    return rt
-        except Exception as e:  # noqa: BLE001
-            log(f"suppressed: {e}")
+
+def ensure_daemon() -> Dict[str, Any]:
+    rt = compatible_runtime()
+    if rt:
+        return rt
     # start detached
     cmd = [sys.executable, str(Path(__file__).resolve()), "--foreground"]
     if os.name == "nt":
@@ -198,17 +213,9 @@ def ensure_daemon() -> Dict[str, Any]:
     deadline = time.time() + 10.0
     while time.time() < deadline:
         time.sleep(0.3)
-        rt = read_runtime()
+        rt = compatible_runtime()
         if rt:
-            try:
-                import urllib.request
-
-                req = urllib.request.Request(f"http://127.0.0.1:{rt['port']}/health")
-                with urllib.request.urlopen(req, timeout=2.0) as resp:
-                    if resp.status == 200:
-                        return rt
-            except Exception as e:  # noqa: BLE001
-                log(f"suppressed: {e}")
+            return rt
     raise RuntimeError("coord daemon failed to start")
 
 
@@ -292,7 +299,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if path == "/health":
-            send_json(self, 200, {"ok": True, "version": "1"})
+            send_json(self, 200, {"ok": True, "version": SCHEMA_VERSION, "workflow_protocol": WORKFLOW_PROTOCOL, "pid": os.getpid()})
             return
 
         # bootstrap
