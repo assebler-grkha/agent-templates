@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TypedDict
 
 import budgets
+import experience
 import scheduling
 from core import Store
 from worktrees import canonical
@@ -16,13 +17,40 @@ from worktrees import canonical
 ROW_LIMIT = 100
 LINK_LIMIT = 20
 VIEWS = frozenset(
-    {"team", "graph", "workspaces", "history", "messages", "decisions", "resources"}
+    {
+        "team",
+        "graph",
+        "workspaces",
+        "history",
+        "messages",
+        "decisions",
+        "resources",
+        "architecture",
+        "experience",
+    }
 )
 
 PROJECTS_SQL = """
     SELECT coordinator_directory AS project FROM coord_workflow_tasks
     UNION
     SELECT coordinator_directory FROM coord_workspaces WHERE coordinator_directory IS NOT NULL
+    UNION
+    SELECT project_directory FROM coord_decisions
+"""
+
+ARCHITECTURE_SQL = """
+    SELECT id, project_directory AS project, decision_key, decision, reason,
+           components, replaces, reviewed_conflicts, review_note, superseded_by, created_at
+    FROM coord_decisions
+    WHERE (:project IS NULL OR project_directory = :project)
+"""
+
+EXPERIENCE_SQL = f"""
+    SELECT x.id, x.lesson, x.project_root AS project, x.role, x.task_id,
+           SUBSTR(t.title, 1, 512) AS task_title, x.created_at
+    FROM ({experience.LESSONS_SQL}) x
+    JOIN coord_workflow_tasks t ON t.id = x.task_id AND t.coordinator_directory = x.project_root
+    WHERE t.status = 'accepted'
 """
 
 TASK_ORDER = """
@@ -274,6 +302,11 @@ def activity(
         "graph": (GRAPH_SQL, TASK_ORDER),
         "workspaces": (WORKSPACE_SQL, "project, kind, created_at DESC, id"),
         "messages": (MESSAGES_SQL, "m.seq DESC"),
+        "architecture": (
+            ARCHITECTURE_SQL,
+            "superseded_by IS NOT NULL, created_at DESC, rowid DESC",
+        ),
+        "experience": (EXPERIENCE_SQL, "x.created_at DESC, x.id DESC"),
         "history": (
             TIMELINE_SQL,
             "julianday(h.created_at) DESC, h.seq DESC, h.id DESC",
@@ -301,6 +334,10 @@ def activity(
         if view == "resources":
             add_usage(db, rows)
             rows.sort(key=lambda row: not row["observed_sessions"])
+        if view == "architecture":
+            for row in rows:
+                for field in ("components", "replaces", "reviewed_conflicts"):
+                    row[field] = json.loads(str(row[field]))
         if view == "graph" and rows:
             graph_links(db, rows, project)
         if view == "workspaces":

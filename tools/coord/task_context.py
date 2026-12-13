@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -11,6 +12,7 @@ from itertools import chain
 from pathlib import Path
 
 from core import Conflict, Forbidden, Invalid
+from decisions import active_decisions
 
 DEFAULT_BYTES = 6_000
 MAX_BYTES = 16_000
@@ -117,6 +119,9 @@ def decision_sources(
                   coord_context_score(substr(id, 1, 280) || ' ' || substr(content, 1, :limit)) AS score
            FROM documents
            WHERE typeof(id) = 'text' AND typeof(content) = 'text' AND
+                 domain IS NOT 'coord-experience' AND id NOT LIKE 'coord-experience:%' AND
+                 (CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.kind') END)
+                     IS NOT 'coord-experience' AND
                  coord_context_project(CASE WHEN json_valid(metadata) THEN
                      coalesce(json_extract(metadata, '$.project_root'),
                               json_extract(metadata, '$.path')) END)
@@ -142,6 +147,7 @@ def assemble(
     directory: str,
     git_dir: str,
     data: dict,
+    project_directory: str,
 ) -> dict:
     goal = data.get("goal")
     if not isinstance(goal, str) or not goal.strip() or len(goal) > 2_000:
@@ -155,7 +161,26 @@ def assemble(
     common = Path(git_dir)
     if common.name == ".git":
         project_roots.add(str(common.parent))
-    decisions = decision_sources(db, project_roots, terms) if terms else []
+    # Only explicitly assigned lessons belong in a worker's prompt. Project
+    # decisions apply across this coordinator's worktrees, including child tasks.
+    decisions = [
+        Source(
+            "coord_decision",
+            str(entry["id"]),
+            json.dumps(
+                {
+                    key: entry[key]
+                    for key in ("decision_key", "decision", "reason", "components")
+                },
+                ensure_ascii=False,
+            ),
+        )
+        for entry in active_decisions(
+            db, project_directory, terms=terms, limit=MAX_EVIDENCE
+        )
+    ]
+    if terms:
+        decisions.extend(decision_sources(db, project_roots, terms))
     front: dict[str, Source] = {}
     remaining = []
     for source in decisions + external:
@@ -192,6 +217,10 @@ def assemble(
             continue
         raw = source.text.encode("utf-8")
         snippet = raw[: available - prefix_bytes].decode("utf-8", errors="ignore")
+        if source.kind == "coord_decision" and len(snippet) < len(source.text):
+            # Never present a partially sliced condition as an agreed decision.
+            omitted += 1
+            continue
         if source.text and not snippet:
             omitted += 1
             continue

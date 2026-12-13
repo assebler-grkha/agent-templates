@@ -37,7 +37,7 @@ LOG_FILE = RUNTIME_DIR / "coordd.log"
 PANEL_DIR = Path(__file__).resolve().parent / "panel"
 
 DEFAULT_PORT = int(os.environ.get("COORD_PORT", "7317"))
-WORKFLOW_PROTOCOL = 7
+WORKFLOW_PROTOCOL = 8
 
 
 def log(msg: str) -> None:

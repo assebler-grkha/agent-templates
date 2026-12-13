@@ -13,7 +13,7 @@ $sourceRuntime = Join-Path $RepoRoot "tools\coord"
 $daemonFiles = @(
   'coordd.py', 'core.py', 'workflow.py', 'workspaces.py', 'worktrees.py', 'schema.sql',
   'integration_queue.py', 'task_context.py', 'acceptance.py', 'conflicts.py',
-  'scheduling.py', 'budgets.py', 'dashboard.py'
+  'scheduling.py', 'budgets.py', 'dashboard.py', 'decisions.py', 'experience.py'
 )
 $openCodeSource = Join-Path $RepoRoot "plugins\opencode"
 $openCodeConfig = if ($env:OPENCODE_CONFIG_DIR) { $env:OPENCODE_CONFIG_DIR } else {

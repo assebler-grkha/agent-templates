@@ -279,7 +279,8 @@ class Workflow:
                 canonical(origin) != directory and checkout(origin)[1] != git_dir
             ):
                 raise Forbidden("Context must stay in the current Git repository")
-            return assemble(db, root, directory, git_dir, data)
+            project = parent["coordinator_directory"] if parent else canonical(origin)
+            return assemble(db, root, directory, git_dir, data, project)
 
     def create(self, data: dict) -> dict:
         role = data.get("role")
