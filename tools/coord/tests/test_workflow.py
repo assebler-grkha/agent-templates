@@ -9,7 +9,7 @@ from core import Conflict, Forbidden, Store
 from workflow import Workflow
 
 
-class WorkflowTest(unittest.TestCase):
+class WorkflowFixture(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
@@ -83,6 +83,8 @@ class WorkflowTest(unittest.TestCase):
             )
         )
 
+
+class WorkflowTest(WorkflowFixture):
     def test_dependencies_survive_peer_message_and_checkpoint_retry(self):
         first = self.create("first", role="coord-researcher")
         second = self.create("second", role="coord-reviewer")
@@ -103,8 +105,12 @@ class WorkflowTest(unittest.TestCase):
         self.flow.handle(
             "checkpoint",
             dict(
-                **sender, id=first["id"], key="save", revision=1,
-                progress="Read API", next_step="Verify schema",
+                **sender,
+                id=first["id"],
+                key="save",
+                revision=1,
+                progress="Read API",
+                next_step="Verify schema",
             ),
         )
         self.flow.session_ended("one", deleted=False)
@@ -119,8 +125,13 @@ class WorkflowTest(unittest.TestCase):
 
         def decide(task, action):
             return self.flow.decide(
-                dict(id=task["id"], revision=task["revision"], session="coordinator",
-                     action=action, text="Check edge cases")
+                dict(
+                    id=task["id"],
+                    revision=task["revision"],
+                    session="coordinator",
+                    action=action,
+                    text="Check edge cases",
+                )
             )
 
         resumed = decide(first, "retry")

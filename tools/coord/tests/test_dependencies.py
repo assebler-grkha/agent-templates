@@ -1,16 +1,8 @@
-import unittest
-
-import test_workflow
+from test_workflow import WorkflowFixture
 from core import Conflict, Forbidden, Invalid, NotFound
 
 
-class DependenciesTest(unittest.TestCase):
-    setUp = test_workflow.WorkflowTest.setUp
-    git = staticmethod(test_workflow.WorkflowTest.git)
-    create = test_workflow.WorkflowTest.create
-    start = test_workflow.WorkflowTest.start
-    report = test_workflow.WorkflowTest.report
-
+class DependenciesTest(WorkflowFixture):
     def decide(self, task, action):
         return self.flow.decide(
             dict(id=task["id"], session="coordinator", revision=1, action=action)

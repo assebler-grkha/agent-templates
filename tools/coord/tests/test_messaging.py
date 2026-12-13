@@ -1,15 +1,8 @@
-import unittest
-
-import test_workflow
+from test_workflow import WorkflowFixture
 from core import Conflict, Forbidden, Invalid, NotFound
 
 
-class MessagingTest(unittest.TestCase):
-    setUp = test_workflow.WorkflowTest.setUp
-    git = staticmethod(test_workflow.WorkflowTest.git)
-    create = test_workflow.WorkflowTest.create
-    start = test_workflow.WorkflowTest.start
-
+class MessagingTest(WorkflowFixture):
     def setUpParticipants(self):
         first = self.create("first", role="coord-reviewer")
         second = self.create("second", role="coord-tester", worktree=True)

@@ -46,7 +46,9 @@ class Workflow:
 
     @contextmanager
     def transaction(self) -> Iterator:
-        with self.store._conn() as db, db:
+        # Git operations may outlast SQLite's busy timeout. Queue writers on the
+        # same lock as the daemon's other writes, leaving WAL readers independent.
+        with self.store._lock, self.store._conn() as db, db:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
@@ -104,8 +106,13 @@ class Workflow:
                 task = dict(row)
                 del task["dependency_id"], task["dependency_status"]
                 revision = task.pop("checkpoint_revision")
-                point = {field: task.pop(field) for field in ("progress", "next_step", "saved_at")}
-                task["checkpoint"] = {"revision": revision, **point} if revision is not None else None
+                point = {
+                    field: task.pop(field)
+                    for field in ("progress", "next_step", "saved_at")
+                }
+                task["checkpoint"] = (
+                    {"revision": revision, **point} if revision is not None else None
+                )
                 task["depends_on"] = []
                 task["blockers"] = []
                 tasks[row["id"]] = task
@@ -964,7 +971,10 @@ class Workflow:
                 return self.session_ended(data["session"], deleted=data["deleted"])
             case "cleanup":
                 return self.cleanup(data["id"], data["session"])
-        with self.store._conn() as db, db:
+        connection = (
+            self.transaction if operation in {"ack", "defer"} else self.store._conn
+        )
+        with connection() as db:
             match operation:
                 case "active":
                     rows = db.execute(

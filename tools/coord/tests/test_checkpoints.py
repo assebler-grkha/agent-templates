@@ -1,20 +1,13 @@
 import sys
-import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import test_workflow
+from test_workflow import WorkflowFixture
 from core import Conflict, Forbidden, Invalid
 from workflow import Workflow
 
 
-class CheckpointTest(unittest.TestCase):
-    setUp = test_workflow.WorkflowTest.setUp
-    git = staticmethod(test_workflow.WorkflowTest.git)
-    create = test_workflow.WorkflowTest.create
-    start = test_workflow.WorkflowTest.start
-    report = test_workflow.WorkflowTest.report
-
+class CheckpointTest(WorkflowFixture):
     def save(self, task, session="worker", key="point", **fields):
         return self.flow.handle(
             "checkpoint",
