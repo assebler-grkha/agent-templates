@@ -4,6 +4,7 @@ import argparse
 import base64
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -165,33 +166,7 @@ def exercise(provider, project, runtime, opencode_port):
     )
     worker = current()["session_id"]
     path = "session/" + worker
-    initial = wait_for(
-        lambda: (
-            s if (s := api(path))["time"].get("idle", 0) >= s["time"]["busy"] else None
-        ),
-        "idle worker",
-    )
-    assert initial["agent"] == "coord-builder" and not initial.get("parentID")
-    ordinary = api(
-        "session", {"title": "Ordinary", "agent": "coord-researcher", "model": MODEL}
-    )
-    ordinary_path = "session/" + ordinary["id"]
-    api(ordinary_path + "/agent", {"agent": "build"})
-    for wrong in ("build", "coord-reviewer"):
-        start = time.monotonic()
-        api(path + "/agent", {"agent": wrong})
-        wait_for(
-            lambda: api(path)["agent"] == "coord-builder", "restoring " + wrong, 30
-        )
-        restored = api(path)
-        assert restored["model"] == initial["model"]
-        assert restored["time"]["busy"] == initial["time"]["busy"]
-        assert restored["location"] == initial["location"]
-        assert api(ordinary_path)["agent"] == "build"
-        print(
-            f"PASS {wrong} -> coord-builder in {time.monotonic() - start:.2f}s, same idle session",
-            flush=True,
-        )
+    check_switches(api, path, ready)
     api(
         path + "/synthetic",
         {
@@ -219,9 +194,46 @@ def exercise(provider, project, runtime, opencode_port):
     )
 
 
-def run(opencode, root, provider):
-    import shutil
+def check_switches(api, path, ready):
+    def idle():
+        session = api(path)
+        timing = session["time"]
+        return session if timing.get("idle", 0) >= timing["busy"] else None
 
+    initial = wait_for(idle, "idle worker")
+    assert initial["agent"] == "coord-builder" and not initial.get("parentID")
+    ordinary = api(
+        "session", {"title": "Ordinary", "agent": "coord-researcher", "model": MODEL}
+    )
+    ordinary_path = "session/" + ordinary["id"]
+    api(ordinary_path + "/agent", {"agent": "build"})
+    child = api(
+        "session", {"parentID": initial["id"], "agent": "build", "model": MODEL}
+    )
+    assert child["parentID"] == initial["id"]
+    for wrong in ("build", "coord-reviewer"):
+        if wrong == "coord-reviewer":
+            api("location/reload", {})
+            wait_for(ready, "plugin reload")
+        start = time.monotonic()
+        api(path + "/agent", {"agent": wrong})
+        wait_for(
+            lambda: api(path)["agent"] == "coord-builder", "restoring " + wrong, 30
+        )
+        restored = api(path)
+        assert restored["model"] == initial["model"]
+        assert restored["time"]["busy"] == initial["time"]["busy"]
+        assert restored["location"] == initial["location"]
+        assert api(ordinary_path)["agent"] == "build"
+        assert api("session/" + child["id"])["agent"] == "build"
+        print(
+            f"PASS {wrong} -> coord-builder in {time.monotonic() - start:.2f}s, same idle session",
+            flush=True,
+        )
+    print("PASS reload, unrelated session and child session unchanged", flush=True)
+
+
+def prepare(root, provider):
     cfg = root / "config/opencode"
     shutil.copytree(ROOT / "plugins/opencode/agents", cfg / "agents")
     (cfg / "plugins").mkdir()
@@ -285,6 +297,11 @@ def run(opencode, root, provider):
             "COORD_NO_PANEL": "1",
         }
     )
+    return project, env
+
+
+def run(opencode, root, provider):
+    project, env = prepare(root, provider)
     daemon = [sys.executable, "-B", ROOT / "tools/coord/cli.py"]
     subprocess.run(
         [*daemon, "start"],
