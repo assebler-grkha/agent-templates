@@ -55,7 +55,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
     async function request<T>(operation: string, input: object = {}, start = false): Promise<T> {
       async function send() {
         const runtime = JSON.parse(await readFile(runtimeFile, "utf8")) as { port: number; token: string; workflow_protocol?: number };
-        if (runtime.workflow_protocol !== 4) throw new Error("Установленная служба Coord требует обновления протокола.");
+        if (runtime.workflow_protocol !== 5) throw new Error("Обновите службу и плагин Coord вместе. Требуется протокол 5.");
         return fetch(`http://127.0.0.1:${runtime.port}/opencode/${operation}`, {
           method: "POST",
           headers: { Authorization: `Bearer ${runtime.token}`, "Content-Type": "application/json" },

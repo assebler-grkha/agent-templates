@@ -20,6 +20,7 @@ from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
 from core import (
+    SCHEMA_VERSION,
     connect,
     resolve_db_path,
     Store,
@@ -35,8 +36,7 @@ LOG_FILE = RUNTIME_DIR / "coordd.log"
 PANEL_DIR = Path(__file__).resolve().parent / "panel"
 
 DEFAULT_PORT = int(os.environ.get("COORD_PORT", "7317"))
-SCHEMA_VERSION = "4"
-WORKFLOW_PROTOCOL = 4
+WORKFLOW_PROTOCOL = 5
 
 
 def log(msg: str) -> None:

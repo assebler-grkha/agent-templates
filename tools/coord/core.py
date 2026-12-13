@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+SCHEMA_VERSION = "5"
 
 RATE_LIMIT_DEFAULT = 20
 HOP_LIMIT = 3
@@ -124,7 +125,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS coord_workflow_checkout ON coord_workflow_tasks(git_dir, status)")
         conn.execute(
             "INSERT OR REPLACE INTO coord_meta(key, value, updated_at) VALUES (?,?,?)",
-            ("schema_version", "4", now_ts()),
+            ("schema_version", SCHEMA_VERSION, now_ts()),
         )
 
 
