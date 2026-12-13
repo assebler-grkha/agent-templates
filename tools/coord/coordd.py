@@ -1,0 +1,788 @@
+"""coord daemon: single writer, HTTP/SSE/long-poll, web panel."""
+
+from __future__ import annotations
+
+import argparse
+import http.server
+import json
+import os
+import secrets
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from pathlib import Path
+from typing import Any, Dict, Optional
+from urllib.parse import parse_qs, urlparse
+
+from core import (
+    connect,
+    init_schema,
+    resolve_db_path,
+    Store,
+    backup_db,
+)
+from workflow import Workflow
+
+RUNTIME_DIR = Path(os.environ.get("COORD_RUNTIME_DIR") or Path.home() / ".agent-templates" / "coord")
+RUNTIME_FILE = RUNTIME_DIR / "runtime.json"
+LOG_FILE = RUNTIME_DIR / "coordd.log"
+PANEL_DIR = Path(__file__).resolve().parent / "panel"
+
+DEFAULT_PORT = int(os.environ.get("COORD_PORT", "7317"))
+SCHEMA_VERSION = "1"
+
+
+def log(msg: str) -> None:
+    try:
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        with LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {msg}\n")
+    except Exception as e:  # noqa: BLE001
+        log(f"suppressed: {e}")
+
+
+class DaemonState:
+    def __init__(self) -> None:
+        self.db_path = resolve_db_path()
+        self.store: Store
+        self.token = secrets.token_urlsafe(32)
+        self.bootstrap_code = secrets.token_urlsafe(16)
+        self.port = DEFAULT_PORT
+        self.started_at = time.time()
+        self.panel_sessions: set[str] = set()
+        self.panel_csrf: Dict[str, str] = {}
+        self.dirty = False
+        self.last_board_write: Dict[str, float] = {}
+        self._open_panel_lock = threading.Lock()
+        self._last_panel_open = 0.0
+
+    def init(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.db_path.exists():
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # backup if coord tables absent
+        try:
+            conn = connect(self.db_path)
+            try:
+                row = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='coord_meta'"
+                ).fetchone()
+                if not row:
+                    backup_db(self.db_path)
+                init_schema(conn)
+                # schema version
+                conn.execute(
+                    "INSERT OR REPLACE INTO coord_meta(key, value, updated_at) VALUES (?,?,?)",
+                    ("schema_version", SCHEMA_VERSION, time.time()),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except sqlite3.Error as e:
+            log(f"schema init error: {e}")
+            raise
+        self.write_runtime()
+
+    def write_runtime(self) -> None:
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        panel_url = f"http://127.0.0.1:{self.port}/?code={self.bootstrap_code}"
+        data = {
+            "pid": os.getpid(),
+            "port": self.port,
+            "token": self.token,
+            "bootstrap_code": self.bootstrap_code,
+            "panel_url": panel_url,
+            "db": str(self.db_path),
+            "started_at": self.started_at,
+        }
+        pending = RUNTIME_FILE.with_name(f"runtime-{os.getpid()}.tmp")
+        fd = os.open(str(pending), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(pending, RUNTIME_FILE)
+
+    def mark_dirty(self) -> None:
+        self.dirty = True
+
+    def tick(self) -> None:
+        try:
+            self.store.expire_all()
+        except Exception as e:  # noqa: BLE001
+            log(f"expire error: {e}")
+        # board doc debounce
+        if self.dirty:
+            now = time.time()
+            workspaces = set()
+            try:
+                with self.store._conn() as c:  # type: ignore[attr-defined]
+                    rows = c.execute(
+                        "SELECT DISTINCT workspace FROM coord_agents"
+                    ).fetchall()
+                    workspaces = {r["workspace"] for r in rows}
+                    rows = c.execute(
+                        "SELECT DISTINCT workspace FROM coord_tasks"
+                    ).fetchall()
+                    workspaces |= {r["workspace"] for r in rows}
+            except Exception as e:  # noqa: BLE001
+                log(f"workspace scan error: {e}")
+            for ws in workspaces:
+                last = self.last_board_write.get(ws, 0.0)
+                if now - last >= 2.0:
+                    try:
+                        self.store.write_board_doc(ws)
+                        self.last_board_write[ws] = now
+                    except Exception as e:  # noqa: BLE001
+                        log(f"board write error: {e}")
+            self.dirty = False
+
+    def maybe_open_panel(self) -> None:
+        with self._open_panel_lock:
+            now = time.time()
+            if now - self._last_panel_open < 30.0:
+                return
+            self._last_panel_open = now
+        try:
+            url = f"http://127.0.0.1:{self.port}/#approvals"
+            webbrowser.open(url)
+        except Exception as e:  # noqa: BLE001
+            log(f"panel open error: {e}")
+
+
+STATE = DaemonState()
+
+
+def read_runtime() -> Optional[Dict[str, Any]]:
+    try:
+        if RUNTIME_FILE.exists():
+            return json.loads(RUNTIME_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return None
+
+
+def ensure_daemon() -> Dict[str, Any]:
+    rt = read_runtime()
+    if rt:
+        try:
+            import urllib.request
+
+            req = urllib.request.Request(f"http://127.0.0.1:{rt['port']}/health")
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                if resp.status == 200:
+                    return rt
+        except Exception as e:  # noqa: BLE001
+            log(f"suppressed: {e}")
+    # start detached
+    cmd = [sys.executable, str(Path(__file__).resolve()), "--foreground"]
+    if os.name == "nt":
+        subprocess.Popen(
+            cmd,
+            creationflags=subprocess.DETACHED_PROCESS
+            | subprocess.CREATE_NEW_PROCESS_GROUP,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    else:
+        subprocess.Popen(
+            cmd,
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )
+    # wait for health
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        time.sleep(0.3)
+        rt = read_runtime()
+        if rt:
+            try:
+                import urllib.request
+
+                req = urllib.request.Request(f"http://127.0.0.1:{rt['port']}/health")
+                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                    if resp.status == 200:
+                        return rt
+            except Exception as e:  # noqa: BLE001
+                log(f"suppressed: {e}")
+    raise RuntimeError("coord daemon failed to start")
+
+
+def agent_auth(headers: Any) -> Optional[str]:
+    auth = headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        if auth[7:] == STATE.token:
+            return "agent"
+    tok = headers.get("X-Coord-Token")
+    if tok == STATE.token:
+        return "agent"
+    return None
+
+
+def panel_session(headers: Any) -> Optional[str]:
+    cookie = headers.get("Cookie", "")
+    for part in cookie.split(";"):
+        part = part.strip()
+        if part.startswith("coord_session="):
+            sid = part.split("=", 1)[1]
+            if sid in STATE.panel_sessions:
+                return sid
+    return None
+
+
+def csrf_ok(headers: Any, session_id: Optional[str]) -> bool:
+    if not session_id:
+        return False
+    token = headers.get("X-Coord-CSRF", "")
+    return bool(token) and token == STATE.panel_csrf.get(session_id)
+
+
+def read_json(handler: http.server.BaseHTTPRequestHandler) -> Dict[str, Any]:
+    length = int(handler.headers.get("Content-Length", "0") or 0)
+    if length < 0 or length > 1_000_000:
+        raise ValueError("bad content length")
+    raw = handler.rfile.read(length) if length else b"{}"
+    if not raw:
+        return {}
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise ValueError("invalid json")
+
+
+def send_json(
+    handler: http.server.BaseHTTPRequestHandler, status: int, data: Any
+) -> None:
+    body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def send_text(
+    handler: http.server.BaseHTTPRequestHandler,
+    status: int,
+    text: str,
+    content_type: str = "text/plain; charset=utf-8",
+) -> None:
+    body = text.encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        log(f"{self.address_string()} {fmt % args}")
+
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if path == "/health":
+            send_json(self, 200, {"ok": True, "version": "1"})
+            return
+
+        # bootstrap
+        if path == "/":
+            code = qs.get("code", [None])[0]
+            if code and code == STATE.bootstrap_code:
+                sid = secrets.token_urlsafe(24)
+                STATE.panel_sessions.add(sid)
+                csrf = secrets.token_urlsafe(24)
+                STATE.panel_csrf[sid] = csrf
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.send_header(
+                    "Set-Cookie",
+                    f"coord_session={sid}; Path=/; HttpOnly; SameSite=Strict",
+                )
+                self.send_header(
+                    "Set-Cookie", f"coord_csrf={csrf}; Path=/; SameSite=Strict"
+                )
+                self.end_headers()
+                return
+            sid = panel_session(self.headers)
+            if not sid:
+                send_text(
+                    self,
+                    200,
+                    "<h1>coord panel</h1><p>Open via bootstrap URL from runtime.json.</p>",
+                    "text/html; charset=utf-8",
+                )
+                return
+            panel_file = PANEL_DIR / "index.html"
+            if panel_file.exists():
+                send_text(
+                    self,
+                    200,
+                    panel_file.read_text(encoding="utf-8"),
+                    "text/html; charset=utf-8",
+                )
+            else:
+                send_text(
+                    self, 200, "<h1>panel missing</h1>", "text/html; charset=utf-8"
+                )
+            return
+
+        if path in ("/app.js", "/style.css"):
+            f = PANEL_DIR / path.lstrip("/")
+            if f.exists():
+                ct = (
+                    "application/javascript; charset=utf-8"
+                    if path.endswith(".js")
+                    else "text/css; charset=utf-8"
+                )
+                send_text(self, 200, f.read_text(encoding="utf-8"), ct)
+            else:
+                send_text(self, 404, "not found")
+            return
+
+        if path == "/api/session":
+            sid = panel_session(self.headers)
+            if not sid:
+                send_json(self, 401, {"error": "unauthorized"})
+                return
+            workspaces = []
+            try:
+                with STATE.store._conn() as c:  # type: ignore[attr-defined]
+                    rows = c.execute(
+                        "SELECT DISTINCT workspace FROM coord_agents"
+                    ).fetchall()
+                    workspaces = [r["workspace"] for r in rows]
+                    rows = c.execute(
+                        "SELECT DISTINCT workspace FROM coord_tasks"
+                    ).fetchall()
+                    workspaces = sorted(
+                        set(workspaces) | {r["workspace"] for r in rows}
+                    )
+            except Exception as e:  # noqa: BLE001
+                log(f"suppressed: {e}")
+            if not workspaces:
+                workspaces = [os.getcwd().replace("\\", "/")]
+            send_json(
+                self,
+                200,
+                {
+                    "session": sid,
+                    "csrf": STATE.panel_csrf.get(sid),
+                    "workspaces": workspaces,
+                    "panel_url": f"http://127.0.0.1:{STATE.port}/",
+                },
+            )
+            return
+
+        if path == "/api/board":
+            sid = panel_session(self.headers)
+            if not sid:
+                send_json(self, 401, {"error": "unauthorized"})
+                return
+            ws = qs.get("workspace", [None])[0]
+            if not ws:
+                send_json(self, 400, {"error": "workspace required"})
+                return
+            try:
+                b = STATE.store.board(ws)
+            except Exception as e:
+                send_json(self, 400, {"error": str(e)})
+                return
+            send_json(self, 200, b)
+            return
+
+        if path == "/api/approvals":
+            sid = panel_session(self.headers)
+            if not sid:
+                send_json(self, 401, {"error": "unauthorized"})
+                return
+            ws = qs.get("workspace", [None])[0]
+            if not ws:
+                send_json(self, 400, {"error": "workspace required"})
+                return
+            status = qs.get("status", [None])[0]
+            try:
+                data = STATE.store.list_approvals(ws, status)
+            except Exception as e:
+                send_json(self, 400, {"error": str(e)})
+                return
+            send_json(self, 200, {"approvals": data})
+            return
+
+        if path == "/api/policy":
+            sid = panel_session(self.headers)
+            if not sid:
+                send_json(self, 401, {"error": "unauthorized"})
+                return
+            ws = qs.get("workspace", [None])[0]
+            if not ws:
+                send_json(self, 400, {"error": "workspace required"})
+                return
+            try:
+                p = STATE.store.get_policy(ws)
+            except Exception as e:
+                send_json(self, 400, {"error": str(e)})
+                return
+            send_json(self, 200, p)
+            return
+
+        if path == "/api/events":
+            # SSE
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            since = 0
+            try:
+                since = int(qs.get("since", ["0"])[0])
+            except ValueError:
+                since = 0
+            ws = qs.get("workspace", [None])[0]
+            last = since
+            try:
+                while True:
+                    if ws:
+                        evs = STATE.store.events_since(ws, last, 100)
+                    else:
+                        evs = []
+                    for e in evs:
+                        payload = json.dumps(e, ensure_ascii=False)
+                        self.wfile.write(
+                            f"id: {e['seq']}\ndata: {payload}\n\n".encode("utf-8")
+                        )
+                        self.wfile.flush()
+                        last = e["seq"]
+                    self.wfile.write(b": heartbeat\n\n")
+                    self.wfile.flush()
+                    time.sleep(1.0)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            return
+
+        # agent endpoints are POST; GET not allowed here
+        send_json(self, 404, {"error": "not found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urlparse(self.path)
+        path = parsed.path
+        # agent-authenticated endpoints
+        if agent_auth(self.headers) == "agent":
+            try:
+                data = read_json(self)
+            except ValueError as e:
+                send_json(self, 400, {"error": str(e)})
+                return
+            try:
+                if path.startswith("/opencode/"):
+                    result = Workflow(STATE.store, RUNTIME_DIR / "worktrees").handle(
+                        path.removeprefix("/opencode/"), data
+                    )
+                    send_json(self, 200, result)
+                    return
+                if path == "/register":
+                    r = STATE.store.register_agent(
+                        data.get("agent_id", ""),
+                        data.get("workspace", ""),
+                        data.get("app", "unknown"),
+                        data.get("session_id"),
+                        data.get("label"),
+                        data.get("role"),
+                        data.get("capabilities"),
+                    )
+                    STATE.mark_dirty()
+                    send_json(self, 200, r)
+                    return
+                if path == "/heartbeat":
+                    r = STATE.store.heartbeat(data.get("agent_id", ""))
+                    send_json(self, 200, r)
+                    return
+                if path == "/send":
+                    r = STATE.store.send_message(
+                        workspace=data.get("workspace", ""),
+                        from_agent=data.get("from_agent", ""),
+                        to_agent=data.get("to_agent"),
+                        kind=data.get("kind", "notify"),
+                        summary=data.get("summary", ""),
+                        body=data.get("body"),
+                        thread_id=data.get("thread_id"),
+                        requires_ack=bool(data.get("requires_ack", False)),
+                        idempotency_key=data.get("idempotency_key"),
+                        hop_count=int(data.get("hop_count", 0)),
+                        priority=int(data.get("priority", 5)),
+                        expires_at=data.get("expires_at"),
+                    )
+                    STATE.mark_dirty()
+                    send_json(self, 200, r)
+                    return
+                if path == "/inbox":
+                    r = STATE.store.inbox(
+                        data.get("agent_id", ""),
+                        wait=float(data.get("wait", 0.0)),
+                        limit=int(data.get("limit", 50)),
+                    )
+                    send_json(self, 200, {"messages": r})
+                    return
+                if path == "/ack":
+                    r = STATE.store.ack(
+                        data.get("agent_id", ""), data.get("message_seqs", [])
+                    )
+                    send_json(self, 200, r)
+                    return
+                if path == "/task/create":
+                    r = STATE.store.create_task(
+                        workspace=data.get("workspace", ""),
+                        title=data.get("title", ""),
+                        created_by=data.get("created_by", ""),
+                        body=data.get("body"),
+                        required_role=data.get("required_role"),
+                        priority=int(data.get("priority", 5)),
+                        risk=data.get("risk", "normal"),
+                        depends_on=data.get("depends_on"),
+                    )
+                    STATE.mark_dirty()
+                    send_json(self, 200, r)
+                    return
+                if path == "/task/claim":
+                    r = STATE.store.claim_task(
+                        data.get("task_id", ""),
+                        data.get("agent_id", ""),
+                        int(data.get("lease_s", 900)),
+                    )
+                    STATE.mark_dirty()
+                    send_json(self, 200, r)
+                    return
+                if path == "/task/update":
+                    r = STATE.store.update_task(
+                        data.get("task_id", ""),
+                        data.get("agent_id", ""),
+                        status=data.get("status"),
+                        note=data.get("note"),
+                        version=data.get("version"),
+                    )
+                    STATE.mark_dirty()
+                    send_json(self, 200, r)
+                    return
+                if path == "/task/complete":
+                    r = STATE.store.complete_task(
+                        data.get("task_id", ""),
+                        data.get("agent_id", ""),
+                        data.get("summary"),
+                    )
+                    STATE.mark_dirty()
+                    send_json(self, 200, r)
+                    return
+                if path == "/lock":
+                    r = STATE.store.acquire_lock(
+                        data.get("workspace", ""),
+                        data.get("resource", ""),
+                        data.get("agent_id", ""),
+                        int(data.get("ttl_s", 900)),
+                        data.get("reason"),
+                    )
+                    STATE.mark_dirty()
+                    send_json(self, 200, r)
+                    return
+                if path == "/unlock":
+                    r = STATE.store.release_lock(
+                        data.get("workspace", ""),
+                        data.get("resource", ""),
+                        data.get("agent_id", ""),
+                        int(data.get("token", 0)),
+                    )
+                    STATE.mark_dirty()
+                    send_json(self, 200, r)
+                    return
+                if path == "/check":
+                    r = STATE.store.check_lock(
+                        data.get("workspace", ""),
+                        data.get("resource", ""),
+                        data.get("agent_id", ""),
+                    )
+                    send_json(self, 200, r)
+                    return
+                if path == "/approval/request":
+                    r = STATE.store.request_approval(
+                        data.get("workspace", ""),
+                        data.get("requested_by", ""),
+                        data.get("action", ""),
+                        data.get("risk", "normal"),
+                        data.get("details"),
+                        int(data.get("ttl_s", 900)),
+                    )
+                    STATE.mark_dirty()
+                    STATE.maybe_open_panel()
+                    send_json(self, 200, r)
+                    return
+                if path == "/tasks":
+                    r = STATE.store.list_tasks(
+                        data.get("workspace", ""), data.get("status")
+                    )
+                    send_json(self, 200, {"tasks": r})
+                    return
+                if path == "/who":
+                    r = STATE.store.list_agents(data.get("workspace", ""))
+                    send_json(self, 200, {"agents": r})
+                    return
+                if path == "/events":
+                    r = STATE.store.events_since(
+                        data.get("workspace", ""),
+                        int(data.get("since", 0)),
+                        int(data.get("limit", 100)),
+                    )
+                    send_json(self, 200, {"events": r})
+                    return
+            except Exception as e:  # noqa: BLE001
+                from core import CoordError as CE
+
+                if isinstance(e, CE):
+                    send_json(self, e.status, {"error": e.code, "message": e.message})
+                    return
+                log(f"agent endpoint error: {e}")
+                send_json(self, 500, {"error": "internal", "message": str(e)})
+                return
+
+        # panel-authenticated endpoints
+        sid = panel_session(self.headers)
+        if sid:
+            if not csrf_ok(self.headers, sid):
+                send_json(self, 403, {"error": "csrf"})
+                return
+            try:
+                data = read_json(self)
+            except ValueError as e:
+                send_json(self, 400, {"error": str(e)})
+                return
+            try:
+                if path == "/api/approvals/decide":
+                    r = STATE.store.decide_approval(
+                        data.get("approval_id", ""),
+                        data.get("decision", ""),
+                        data.get("decided_by", "human"),
+                        data.get("nonce", ""),
+                    )
+                    STATE.mark_dirty()
+                    send_json(self, 200, r)
+                    return
+                if path == "/api/policy/propose":
+                    r = STATE.store.propose_policy(
+                        data.get("workspace", ""), data.get("policy", {})
+                    )
+                    send_json(self, 200, r)
+                    return
+                if path == "/api/policy/apply":
+                    r = STATE.store.activate_policy(
+                        data.get("workspace", ""),
+                        data.get("hash", ""),
+                        data.get("decided_by", "human"),
+                    )
+                    STATE.mark_dirty()
+                    send_json(self, 200, r)
+                    return
+            except Exception as e:
+                from core import CoordError as CE
+
+                if isinstance(e, CE):
+                    send_json(self, e.status, {"error": e.code, "message": e.message})
+                    return
+                log(f"panel endpoint error: {e}")
+                send_json(self, 500, {"error": "internal", "message": str(e)})
+                return
+
+        send_json(self, 401, {"error": "unauthorized"})
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        self.send_response(204)
+        self.end_headers()
+
+
+def ticker() -> None:
+    while True:
+        time.sleep(5.0)
+        try:
+            STATE.tick()
+        except Exception as e:  # noqa: BLE001
+            log(f"ticker error: {e}")
+
+
+def main() -> int:
+    global DEFAULT_PORT
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--db", type=str, default=None)
+    parser.add_argument("--foreground", action="store_true")
+    parser.add_argument("--ensure", action="store_true")
+    parser.add_argument("--stop", action="store_true")
+    args = parser.parse_args()
+
+    if args.ensure:
+        try:
+            rt = ensure_daemon()
+            print(json.dumps(rt))
+            return 0
+        except Exception as e:
+            print(json.dumps({"error": str(e)}))
+            return 1
+
+    if args.stop:
+        rt = read_runtime()
+        if rt:
+            pid = rt.get("pid")
+            try:
+                if os.name == "nt":
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/F"], capture_output=True
+                    )
+                else:
+                    os.kill(pid, 15)
+            except Exception as e:  # noqa: BLE001
+                log(f"suppressed: {e}")
+            try:
+                RUNTIME_FILE.unlink(missing_ok=True)
+            except Exception as e:  # noqa: BLE001
+                log(f"suppressed: {e}")
+        return 0
+
+    if args.db:
+        os.environ["COORD_DB"] = args.db
+    STATE.port = args.port
+    STATE.db_path = resolve_db_path()
+
+    # bind
+    try:
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", STATE.port), Handler)
+    except OSError as e:
+        # maybe already running
+        rt = read_runtime()
+        if rt and rt.get("port") == STATE.port:
+            log("daemon already running on port; exiting")
+            return 0
+        log(f"bind failed: {e}")
+        return 1
+
+    try:
+        STATE.init()
+        STATE.store = Store(STATE.db_path)
+        threading.Thread(target=ticker, daemon=True).start()
+        log(f"coordd started pid={os.getpid()} port={STATE.port} db={STATE.db_path}")
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("coordd: interrupted, shutting down")
+        log("coordd interrupted, shutting down")
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

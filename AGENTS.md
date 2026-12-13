@@ -19,6 +19,8 @@ Inherits: global user_rules (3-Tier Search, No Greedy Reads, YAGNI, Aislop)
 
 <!-- ZONE: DYNAMIC: NAVIGATION: START -->
 ## Core Entry Points (Top 5-8)
+- Coordination system: docs/plans/agent-coordination.md
+- Coordination rules: rules/modules/agent-coordination.md
 - Entrypoint: src/index.ts
 - Configuration: config/
 - API Routes: src/api/

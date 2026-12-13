@@ -1,0 +1,164 @@
+-- coord schema v1
+-- Canonical coordination state. Lives in the AgentDB SQLite file.
+
+PRAGMA journal_mode = WAL;
+
+-- Mirror of AgentDB documents table (created only if absent; never alters existing).
+CREATE TABLE IF NOT EXISTS documents (
+  id TEXT PRIMARY KEY,
+  domain TEXT,
+  content TEXT,
+  metadata TEXT,
+  embedding BLOB,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS coord_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS coord_agents (
+    agent_id TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL,
+    app TEXT NOT NULL,
+    session_id TEXT,
+    label TEXT,
+    role TEXT,
+    capabilities TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'online',
+    pid INTEGER,
+    host TEXT,
+    registered_at TEXT NOT NULL,
+    last_seen REAL NOT NULL,
+    inbox_seq INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS coord_tasks (
+    task_id TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT,
+    status TEXT NOT NULL DEFAULT 'todo',
+    owner TEXT,
+    required_role TEXT,
+    priority INTEGER NOT NULL DEFAULT 5,
+    risk TEXT NOT NULL DEFAULT 'normal',
+    lease_until REAL,
+    version INTEGER NOT NULL DEFAULT 1,
+    depends_on TEXT NOT NULL DEFAULT '[]',
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS coord_workflow_tasks (
+    id TEXT PRIMARY KEY,
+    request_key TEXT NOT NULL UNIQUE,
+    coordinator TEXT NOT NULL,
+    requester TEXT NOT NULL,
+    coordinator_directory TEXT NOT NULL,
+    parent_id TEXT REFERENCES coord_workflow_tasks(id),
+    role TEXT NOT NULL,
+    title TEXT NOT NULL,
+    brief TEXT NOT NULL,
+    repository TEXT NOT NULL,
+    directory TEXT NOT NULL,
+    git_dir TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    base TEXT NOT NULL,
+    base_commit TEXT,
+    managed INTEGER NOT NULL,
+    writable INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    session_id TEXT UNIQUE,
+    initial_sent INTEGER NOT NULL DEFAULT 0,
+    report TEXT,
+    error TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS coord_workflow_directory ON coord_workflow_tasks(coordinator_directory, status);
+
+CREATE TABLE IF NOT EXISTS coord_workflow_messages (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
+    recipient TEXT NOT NULL,
+    text TEXT NOT NULL,
+    retry_after REAL NOT NULL DEFAULT 0,
+    delivered INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS coord_messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id TEXT NOT NULL UNIQUE,
+    workspace TEXT NOT NULL,
+    thread_id TEXT,
+    from_agent TEXT NOT NULL,
+    to_agent TEXT,
+    kind TEXT NOT NULL DEFAULT 'notify',
+    priority INTEGER NOT NULL DEFAULT 5,
+    summary TEXT NOT NULL,
+    body TEXT,
+    requires_ack INTEGER NOT NULL DEFAULT 0,
+    hop_count INTEGER NOT NULL DEFAULT 0,
+    idempotency_key TEXT UNIQUE,
+    created_at TEXT NOT NULL,
+    expires_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS coord_deliveries (
+    message_seq INTEGER NOT NULL,
+    agent_id TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    delivered_at REAL,
+    acked_at REAL,
+    PRIMARY KEY (message_seq, agent_id)
+);
+
+CREATE TABLE IF NOT EXISTS coord_locks (
+    workspace TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    fencing_token INTEGER NOT NULL,
+    reason TEXT,
+    acquired_at REAL NOT NULL,
+    expires_at REAL NOT NULL,
+    PRIMARY KEY (workspace, resource)
+);
+
+CREATE TABLE IF NOT EXISTS coord_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    workspace TEXT NOT NULL,
+    type TEXT NOT NULL,
+    actor TEXT,
+    subject TEXT,
+    payload TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS coord_approvals (
+    approval_id TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL,
+    requested_by TEXT NOT NULL,
+    action TEXT NOT NULL,
+    risk TEXT NOT NULL,
+    details TEXT,
+    status TEXT NOT NULL DEFAULT 'pending',
+    decided_by TEXT,
+    decided_at REAL,
+    nonce TEXT NOT NULL,
+    expires_at REAL NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_coord_agents_workspace ON coord_agents(workspace, status);
+CREATE INDEX IF NOT EXISTS idx_coord_tasks_workspace ON coord_tasks(workspace, status);
+CREATE INDEX IF NOT EXISTS idx_coord_tasks_owner ON coord_tasks(owner, status);
+CREATE INDEX IF NOT EXISTS idx_coord_messages_workspace_seq ON coord_messages(workspace, seq);
+CREATE INDEX IF NOT EXISTS idx_coord_messages_to ON coord_messages(to_agent, seq);
+CREATE INDEX IF NOT EXISTS idx_coord_deliveries_agent ON coord_deliveries(agent_id, state);
+CREATE INDEX IF NOT EXISTS idx_coord_events_workspace_seq ON coord_events(workspace, seq);
+CREATE INDEX IF NOT EXISTS idx_coord_approvals_workspace ON coord_approvals(workspace, status);
+CREATE INDEX IF NOT EXISTS idx_coord_locks_expires ON coord_locks(expires_at);

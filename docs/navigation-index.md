@@ -13,6 +13,7 @@
 | `tests/` | Модульные и интеграционные тесты | `tests/unit/`, `tests/integration/` |
 | `scripts/` | Автоматизация, миграции и сиды | `scripts/` |
 | `tools/agentdb/` | Вендорный MCP-сервер долгосрочной памяти (5 тулов: search/store/status/list/get) | `tools/agentdb/server.py`, `tools/agentdb/requirements.txt`, `tools/agentdb/mcp.json` |
+| `tools/coord/` и `plugins/opencode/coord.ts` | Задачи, события и интеграция Coord с OpenCode | [Спецификация](plans/coord-opencode.md), [очередь работ и приёмка](plans/coord-opencode-rollout.md) |
 
 ## Ключевые интерфейсы и типы
 <!-- Фиксируйте главные доменные модели и контракты здесь для быстрого поиска без чтения исходников -->

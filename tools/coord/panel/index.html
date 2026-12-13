@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>coord panel</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>coord</h1>
+  <select id="workspace"></select>
+  <span id="status"></span>
+</header>
+<nav>
+  <button data-tab="board" class="active">Board</button>
+  <button data-tab="approvals">Approvals</button>
+  <button data-tab="policy">Policy</button>
+</nav>
+<main id="board" class="tab active"></main>
+<main id="approvals" class="tab"></main>
+<main id="policy" class="tab"></main>
+<script src="/app.js"></script>
+</body>
+</html>
