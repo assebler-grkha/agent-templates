@@ -219,6 +219,7 @@ The rules that make aislop unique. These catch the patterns AI assistants leave 
 | `ai-slop/duplicate-import` | warning | Multiple imports from the same module that should be merged |
 | `ai-slop/hardcoded-url` | warning | Environment-specific URLs hardcoded in production code instead of env/config; Python docstring content is exempt (see notes below the table) |
 | `ai-slop/hardcoded-id` | warning | Provider/project IDs hardcoded in production code instead of env/config |
+| `ai-slop/unmarked-debt` | warning | A mock, stub, or hardcoded value lacks an applicable `AGENT:MOCK`, `AGENT:STUB`, or `AGENT:HARDCODE` marker |
 | `ai-slop/python-bare-except` | warning | Python `except:` blocks that catch everything without naming an exception type |
 | `ai-slop/python-broad-except` | warning | Python broad exception handlers with silent/pass-style bodies |
 | `ai-slop/python-mutable-default` | warning | Python function defaults such as `[]`, `{}`, or `set()` that are shared across calls; only bare top-level defaults, not call-wrapped keyword arguments (see notes below the table) |

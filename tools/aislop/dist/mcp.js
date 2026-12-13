@@ -184376,7 +184376,7 @@ const LOOPBACK_HOSTS = /* @__PURE__ */ new Set([
 	"localhost",
 	"127.0.0.1",
 	"0.0.0.0",
-	"::1"
+	"[::1]"
 ]);
 const VENDOR_API_DOMAINS = [
 	"github.com",
@@ -184451,7 +184451,7 @@ const shouldFlagUrlLiteral = (line, urlText) => {
 	const host = safeUrlHost(urlText);
 	if (!host) return false;
 	if (PLACEHOLDER_HOSTS.has(host)) return false;
-	if (LOOPBACK_HOSTS.has(host)) return !line.includes("AGENT:HARDCODE");
+	if (LOOPBACK_HOSTS.has(host)) return false;
 	if (isVendorApiHost(host)) return false;
 	if (DOC_URL_CONTEXT_RE.test(line) && !ENVIRONMENT_HOST_RE.test(host)) return false;
 	return URL_CONFIG_CONTEXT_RE.test(line) || ENVIRONMENT_HOST_RE.test(host);

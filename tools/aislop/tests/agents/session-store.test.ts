@@ -180,7 +180,7 @@ describe("agent session store", () => {
 		expect(list).toContain("20260607-100000-1");
 		expect(list).toMatch(/Status\s+completed/);
 		expect(list).toContain("82 -> 95");
-		expect(list).toContain("1,680 tokens");
+		expect(list).toContain(`${(1680).toLocaleString()} tokens`);
 		expect(list).toContain("4 tool calls");
 		expect(list).not.toMatch(/20260607-100000-1\s+completed/);
 
@@ -197,7 +197,7 @@ describe("agent session store", () => {
 		expect(show).toContain("$0.0123");
 		expect(show).toMatch(/Passes\s+1/);
 		expect(show).toContain("4 tool calls");
-		expect(show).toMatch(/Transcript\s+\.aislop\/agent\/sessions\/20260607-100000-1\.jsonl/);
+		expect(show).toMatch(/Transcript\s+\.aislop[\\/]agent[\\/]sessions[\\/]20260607-100000-1\.jsonl/);
 		expect(show).toMatch(/Worktree\s+\.aislop\/worktrees\/agent-1/);
 		expect(show).not.toContain(sessionPath);
 		expect(show).toContain("Provider notes");
