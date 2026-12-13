@@ -108,7 +108,11 @@ main.tab { padding-block: 26px 32px; }
 .activity-columns { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 20px; }
 .activity-card { height: 366px; min-width: 0; }
 .activity-list { display: flex; flex-direction: column; padding: 10px 9px; }
-.activity-list h2 { margin: 0 5px 8px; }
+.activity-list-heading {
+  display: flex; align-items: center; justify-content: space-between;
+  flex: none; height: 32px; margin: -4px 5px 6px;
+}
+#decision-kind { min-height: 31px; width: min(150px, 60%); padding: 3px 6px; font-size: 13px; }
 .activity-tasks { min-height: 0; margin: 0; padding: 0; list-style: none; overflow-y: auto; scrollbar-gutter: stable; }
 .activity-tasks li + li { margin-top: 4px; }
 .activity-task {

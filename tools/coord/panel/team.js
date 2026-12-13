@@ -58,6 +58,10 @@ export function teamRows(view, rows, roles, states) {
   const role = (key) => key === "coord-coordinator" ? "Координатор" : roles[key] ?? key;
   const status = (key) => states[key]?.[0] ?? key;
   const ids = new Set(rows.map((row) => row.id));
+  const keys = view === "architecture" ? new Map(rows.map((row) => [row.id, row.decision_key])) : null;
+  const related = (references) => references.length ? references.map((id) => ({
+    id, available: ids.has(id), text: keys.has(id) ? `${keys.get(id)} · ${id}` : id,
+  })) : null;
   const links = (items) => items.length ? items.map((item) => ({
     id: item.id, available: ids.has(item.id), text: `${item.title} · ${status(item.status)}`,
   })) : null;
@@ -109,6 +113,26 @@ export function teamRows(view, rows, roles, states) {
         return {
           ...current, title: role(row.role), ...resources(row),
           share: tokens && row.observed_sessions ? row.tokens / tokens : null,
+        };
+      case "architecture":
+        return {
+          ...current, title: row.decision_key, subtitle: row.components.join(" · "),
+          mark: row.superseded_by ? ["Заменено", "closed"] : ["Действует", "running"],
+          fields: [
+            ["Решение", row.decision], ["Причина", row.reason], ["Компоненты", row.components.join(" · ")],
+            ["Заменено решением", row.superseded_by ? related([row.superseded_by]) : null],
+            ["Заменяет", related(row.replaces)], ["Разбор противоречий", row.review_note],
+            ["Проверены решения", related(row.reviewed_conflicts)], ["Принято", date(row.created_at)],
+            project, ["ID решения", row.id],
+          ],
+        };
+      case "experience":
+        return {
+          ...current, title: row.task_title, subtitle: role(row.role), mark: ["Принята", "running"],
+          fields: [
+            ["Вывод", row.lesson], ["Исполнитель", role(row.role)], ["Сохранено", date(row.created_at)],
+            project, ["Задача Coord", row.task_id], ["ID записи AgentDB", row.id],
+          ],
         };
       default:
         return {

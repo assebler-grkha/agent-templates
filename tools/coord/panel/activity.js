@@ -114,6 +114,7 @@ export function createActivity(api) {
   const feedback = document.getElementById("activity-feedback");
   const nav = document.getElementById("activity-views");
   const picker = document.getElementById("activity-view");
+  const decisionKind = document.getElementById("decision-kind");
   const heading = document.getElementById("activity-list-title");
   const counts = Object.fromEntries(["running", "waiting", "closed"].map(
     (status) => [status, document.getElementById(`activity-${status}`)],
@@ -162,7 +163,7 @@ export function createActivity(api) {
     }
     for (const [status, count] of Object.entries(counts)) count.textContent = data.counts[status];
     if (view !== "tasks") {
-      const rows = teamRows(view, data.rows, roles, states);
+      const rows = teamRows(queryView(), data.rows, roles, states);
       const row = rows.find((item) => item.id === selected) ?? rows[0];
       selected = row?.id ?? "";
       renderList(rows);
@@ -184,13 +185,17 @@ export function createActivity(api) {
     if (feedback.textContent !== message) feedback.textContent = message;
   }
 
+  function queryView() {
+    return view === "decisions" ? decisionKind.value : view;
+  }
+
   async function refresh() {
     clearTimeout(timer);
     request?.abort();
     if (!shown || document.hidden) return;
     const current = new AbortController();
     request = current;
-    const params = new URLSearchParams({ project: project.value, task: selected, view });
+    const params = new URLSearchParams({ project: project.value, task: selected, view: queryView() });
     try {
       const data = await api(`/api/activity?${params}`, { signal: current.signal });
       if (request === current && !current.signal.aborted) setFeedback(render(data));
@@ -206,6 +211,7 @@ export function createActivity(api) {
 
   function changeView(next) {
     view = next;
+    decisionKind.hidden = view !== "decisions";
     heading.textContent = views[view];
     picker.value = view;
     for (const button of nav.children) {
@@ -231,6 +237,7 @@ export function createActivity(api) {
     picker.add(new Option(name, key));
   }
   picker.addEventListener("change", () => changeView(picker.value));
+  decisionKind.addEventListener("change", () => changeView("decisions"));
   project.addEventListener("change", () => changeView(view));
   function selectRow(event) {
     const button = event.target.closest("button[data-task]");
