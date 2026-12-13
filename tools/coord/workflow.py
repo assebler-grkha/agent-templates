@@ -12,6 +12,7 @@ from typing import Iterator
 
 import acceptance as verification
 import budgets
+import dashboard
 import scheduling
 from conflicts import declarations, inspect_conflicts, task_ids
 from core import Conflict, Forbidden, Invalid, NotFound, Store, iso_now, new_id, now_ts
@@ -1098,21 +1099,7 @@ class Workflow:
             project = canonical(project)
         with self.store._conn() as db, db:
             db.execute("BEGIN")
-            projects = db.execute(
-                "SELECT DISTINCT coordinator_directory FROM coord_workflow_tasks ORDER BY coordinator_directory"
-            )
-            counts = {"running": 0, "waiting": 0, "closed": 0}
-            for status, total in db.execute(
-                """SELECT status, COUNT(*) FROM coord_workflow_tasks
-                   WHERE (? IS NULL OR coordinator_directory = ?) GROUP BY status""",
-                (project, project),
-            ):
-                if status in {"accepted", "cancelled"}:
-                    counts["closed"] += total
-                elif status in {"running", "stopping"}:
-                    counts["running"] += total
-                else:
-                    counts["waiting"] += total
+            summary = dashboard.metadata(db, project)
             tasks = [
                 dict(row)
                 for row in db.execute(
@@ -1140,8 +1127,7 @@ class Workflow:
                     ).fetchone()
                 )
             return {
-                "projects": [row[0] for row in projects],
-                "counts": counts,
+                **summary,
                 "tasks": tasks,
                 "detail": detail,
             }

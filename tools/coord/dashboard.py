@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections import defaultdict
 from pathlib import Path
 from typing import TypedDict
 
+import budgets
+import scheduling
 from core import Store
 from worktrees import canonical
 
 ROW_LIMIT = 100
 LINK_LIMIT = 20
-VIEWS = frozenset({"team", "graph", "workspaces", "history", "messages", "decisions"})
+VIEWS = frozenset(
+    {"team", "graph", "workspaces", "history", "messages", "decisions", "resources"}
+)
 
 PROJECTS_SQL = """
     SELECT coordinator_directory AS project FROM coord_workflow_tasks
@@ -30,6 +35,13 @@ TEAM_SQL = """
     SELECT t.id, t.id AS task_id, SUBSTR(t.title, 1, 512) AS task_title,
            t.coordinator_directory AS project, t.role, t.status, t.session_id,
            t.branch, t.directory, t.revision
+    FROM coord_workflow_tasks t
+    WHERE (:project IS NULL OR t.coordinator_directory = :project)
+"""
+
+RESOURCE_SQL = """
+    SELECT t.id, SUBSTR(t.title, 1, 512) AS title, t.role, t.status, t.session_id,
+           t.coordinator_directory AS project
     FROM coord_workflow_tasks t
     WHERE (:project IS NULL OR t.coordinator_directory = :project)
 """
@@ -61,6 +73,11 @@ WORKSPACE_SQL = f"""
     SELECT id, SUBSTR(name, 1, 512) AS name, coordinator_directory AS project,
            status, directory, branch, base, created_at, 'worktree' AS kind
     FROM coord_workspaces WHERE (:project IS NULL OR coordinator_directory = :project)
+    UNION ALL
+    SELECT 'task:' || id, SUBSTR(title, 1, 512), coordinator_directory, status,
+           directory, branch, base, created_at, 'task'
+    FROM coord_workflow_tasks WHERE managed = 1 AND workspace_id IS NULL
+        AND (:project IS NULL OR coordinator_directory = :project)
     UNION ALL
     SELECT 'original:' || project, NULL, project, 'original', project,
            NULL, NULL, NULL, 'original'
@@ -202,12 +219,58 @@ def graph_links(
             row[key] = links[task_id]
 
 
+def add_schedule(db: sqlite3.Connection, rows: list[dict[str, object]]) -> None:
+    by_id = {row["id"]: row for row in rows}
+    for origin in {str(row["project"]) for row in rows}:
+        blocked = budgets.blocked_scopes(db, origin)
+        for task in db.execute(
+            scheduling.QUEUE
+            + """SELECT s.id, s.coordinator, s.max_parallel, COALESCE(o.used, 0) AS occupied_slots,
+                        w.priority, w.blocked_by, w.id IS NOT NULL OR s.status = 'start' AS pending
+                 FROM scoped s LEFT JOIN occupied o ON o.coordinator = s.coordinator
+                 LEFT JOIN waiting w ON w.id = s.id
+                 WHERE s.id IN (SELECT value FROM json_each(?))""",
+            (origin, origin, json.dumps(list(by_id))),
+        ):
+            row = by_id[task["id"]]
+            for field in ("max_parallel", "occupied_slots", "priority", "blocked_by"):
+                row[field] = task[field]
+            if (
+                task["pending"]
+                and task["coordinator"] in blocked
+                and not row["blocked_by"]
+            ):
+                row["blocked_by"] = "budget"
+
+
+def add_usage(db: sqlite3.Connection, rows: list[dict[str, object]]) -> None:
+    by_task: dict[str, list[dict]] = defaultdict(list)
+    for session in db.execute(
+        budgets.SESSION_METRICS
+        + " WHERE s.task_id IN (SELECT value FROM json_each(?))",
+        (json.dumps([row["id"] for row in rows]),),
+    ):
+        by_task[session["task_id"]].append(dict(session))
+    for row in rows:
+        sessions = by_task[str(row["id"])]
+        row.update(budgets.total(sessions))
+        row.update(budgets.coverage(sessions))
+        row["observed_models"] = [
+            json.loads(model)
+            for model in sorted({s["model"] for s in sessions if s["model"]})
+        ]
+        if row.pop("session_id") and not sessions:
+            # Sessions created before usage tracking may have no budget row yet.
+            row["assigned_sessions"] = row["unobserved_sessions"] = 1
+
+
 def activity(
     store: Store, view: str, project: str | None, _task: str | None = None
 ) -> ActivityView:
     project = canonical(project) if project else None
     queries = {
         "team": (TEAM_SQL, TASK_ORDER),
+        "resources": (RESOURCE_SQL, TASK_ORDER),
         "graph": (GRAPH_SQL, TASK_ORDER),
         "workspaces": (WORKSPACE_SQL, "project, kind, created_at DESC, id"),
         "messages": (MESSAGES_SQL, "m.seq DESC"),
@@ -233,6 +296,11 @@ def activity(
             dict(row)
             for row in db.execute(f"{query} ORDER BY {order} LIMIT :limit", params)
         ]
+        if view in {"team", "graph"}:
+            add_schedule(db, rows)
+        if view == "resources":
+            add_usage(db, rows)
+            rows.sort(key=lambda row: not row["observed_sessions"])
         if view == "graph" and rows:
             graph_links(db, rows, project)
         if view == "workspaces":

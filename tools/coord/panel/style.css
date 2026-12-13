@@ -126,7 +126,7 @@ main.tab { padding-block: 26px 32px; }
 }
 .activity-task:hover, .activity-task[aria-pressed="true"] { background: var(--selected); }
 .activity-task:focus-visible { outline-offset: -2px; }
-.activity-task-text { display: block; min-width: 0; }
+.activity-task-text { display: block; min-width: 0; flex: 1; }
 .activity-task-text > * { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .activity-task-text > span { color: var(--muted); font-size: 12px; }
 .task-state { display: inline-block; flex: none; border-radius: 6px; padding: 4px 8px; font-size: 11px; }

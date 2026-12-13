@@ -77,7 +77,10 @@ def resolve_db_path() -> Path:
         val = os.environ.get(env)
         if val:
             return Path(val).expanduser()
-    runtime = Path(os.environ.get("COORD_RUNTIME_DIR") or Path.home() / ".agent-templates" / "coord")
+    runtime = Path(
+        os.environ.get("COORD_RUNTIME_DIR")
+        or Path.home() / ".agent-templates" / "coord"
+    )
     configured = runtime / "db-path.txt"
     if configured.is_file():
         value = configured.read_text(encoding="utf-8-sig").strip()
@@ -108,12 +111,22 @@ def init_schema(conn: sqlite3.Connection) -> None:
         columns = conn.execute("PRAGMA table_info(coord_workflow_tasks)").fetchall()
         column_names = {column[1] for column in columns}
         if "revision" not in column_names:
-            conn.execute("ALTER TABLE coord_workflow_tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
+            conn.execute(
+                "ALTER TABLE coord_workflow_tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1"
+            )
         if "workspace_id" not in column_names:
-            conn.execute("ALTER TABLE coord_workflow_tasks ADD COLUMN workspace_id TEXT REFERENCES coord_workspaces(id)")
-        workspace_columns = conn.execute("PRAGMA table_info(coord_workspaces)").fetchall()
-        if not any(column[1] == "coordinator_directory" for column in workspace_columns):
-            conn.execute("ALTER TABLE coord_workspaces ADD COLUMN coordinator_directory TEXT")
+            conn.execute(
+                "ALTER TABLE coord_workflow_tasks ADD COLUMN workspace_id TEXT REFERENCES coord_workspaces(id)"
+            )
+        workspace_columns = conn.execute(
+            "PRAGMA table_info(coord_workspaces)"
+        ).fetchall()
+        if not any(
+            column[1] == "coordinator_directory" for column in workspace_columns
+        ):
+            conn.execute(
+                "ALTER TABLE coord_workspaces ADD COLUMN coordinator_directory TEXT"
+            )
             conn.execute(
                 """UPDATE coord_workspaces SET coordinator_directory = (
                        SELECT MIN(coordinator_directory) FROM coord_workflow_tasks
@@ -121,8 +134,12 @@ def init_schema(conn: sqlite3.Connection) -> None:
                        HAVING COUNT(*) > 0 AND COUNT(DISTINCT coordinator_directory) = 1
                    )"""
             )
-        conn.execute("CREATE INDEX IF NOT EXISTS coord_workspace_origin ON coord_workspaces(coordinator_directory, coordinator)")
-        conn.execute("CREATE INDEX IF NOT EXISTS coord_workflow_checkout ON coord_workflow_tasks(git_dir, status)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS coord_workspace_origin ON coord_workspaces(coordinator_directory, coordinator)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS coord_workflow_checkout ON coord_workflow_tasks(git_dir, status)"
+        )
         conn.execute(
             "INSERT OR REPLACE INTO coord_meta(key, value, updated_at) VALUES (?,?,?)",
             ("schema_version", SCHEMA_VERSION, now_ts()),

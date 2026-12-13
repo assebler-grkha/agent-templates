@@ -1,5 +1,6 @@
 from test_workflow import WorkflowFixture
 
+import dashboard
 from core import Conflict, Forbidden, Invalid, NotFound
 from workflow import Workflow
 
@@ -156,6 +157,44 @@ class BudgetTest(WorkflowFixture):
         self.assertEqual(resumed["session_id"], "worker")
         self.assertEqual(resumed["revision_text"], "Repeat the check")
         self.assertEqual(resumed["revision"], 2)
+        decisions = dashboard.activity(self.flow.store, "decisions", str(self.repo))
+        self.assertEqual(decisions["rows"][0]["kind"], "revised")
+
+    def test_dashboard_scopes_observations_and_admission_to_project(self):
+        project = str(self.repo)
+        first = self.create("first", role="coord-researcher")
+        self.start(first, "observed")
+        self.sample(
+            "observed",
+            11,
+            0.125,
+            1000,
+            1300,
+            model={"provider_id": "test", "id": "model"},
+        )
+        waiting = self.create("waiting", role="coord-reviewer")
+        self.create(
+            "outside",
+            session="other",
+            origin=str(self.repo.parent),
+            role="coord-researcher",
+        )
+        self.budget(limits={"tokens": 1})
+
+        def panel(view):
+            return {
+                r["id"]: r
+                for r in dashboard.activity(self.flow.store, view, project)["rows"]
+            }
+
+        resources = panel("resources")
+        self.assertEqual(set(resources), {first["id"], waiting["id"]})
+        self.assertEqual(resources[first["id"]]["tokens"], 28)
+        self.assertEqual(resources[first["id"]]["active_ms"], 300)
+        self.assertEqual(resources[first["id"]]["observed_models"][0]["id"], "model")
+        self.assertEqual(resources[waiting["id"]]["observed_sessions"], 0)
+        for view in ("team", "graph"):
+            self.assertEqual(panel(view)[waiting["id"]]["blocked_by"], "budget")
 
     def test_compare_matches_task_and_base_and_preserves_default_and_override(self):
         left = self.create("inherited", worktree=True)

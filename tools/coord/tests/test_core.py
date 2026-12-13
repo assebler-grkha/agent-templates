@@ -1,13 +1,11 @@
 import os
+import sys
 import tempfile
 import threading
 import time
 import unittest
 
-sys_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-import sys
-
-sys.path.insert(0, sys_path)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core import Store, CoordError, Conflict, Forbidden, RateLimited, Invalid
 

@@ -417,11 +417,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             task = qs.get("task", [None])[0]
             try:
                 if view == "tasks":
-                    activity = Workflow(STATE.store, RUNTIME_DIR / "worktrees").activity(
-                        project, task
-                    )
-                    with STATE.store._conn() as db:
-                        activity["projects"] = dashboard.projects(db)
+                    activity = Workflow(
+                        STATE.store, RUNTIME_DIR / "worktrees"
+                    ).activity(project, task)
                 elif view in dashboard.VIEWS:
                     activity = dashboard.activity(STATE.store, view, project, task)
                 else:

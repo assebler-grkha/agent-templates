@@ -42,7 +42,7 @@ function resources(row) {
     subtitle: measured ? `${number.format(row.tokens)} токенов · ${duration}` : row.title,
     mark: [measured ? cost.format(row.cost_usd) : "Нет данных", incomplete ? "waiting" : "closed"],
     fields: [
-      ["Задача", row.title], ["Модель", models.join(", ") || "Не определена"],
+      ["Задача", row.title], ["Проект", row.project], ["Модель", models.join(", ") || "Не определена"],
       ["Сессии с данными", `${row.observed_sessions} из ${row.assigned_sessions}`],
       ["Недоступные сессии", row.unavailable_sessions || null],
       ["Токены", measured ? `Вход ${number.format(row.input_tokens)} · Выход ${number.format(row.output_tokens)} · Рассуждения ${number.format(row.reasoning_tokens)}` : null],
@@ -94,7 +94,8 @@ export function teamRows(view, rows, roles, states) {
       case "workspaces":
         return {
           ...current, title: row.name, subtitle: row.branch || row.directory, mark: workspaceStates[row.status],
-          fields: [["Каталог", row.directory], ["Ветка", row.branch], ["Базовая ветка", row.base], project,
+          fields: [["Каталог", row.directory], ["Ветка", row.branch], ["Базовая ветка", row.base],
+            ["Задача Coord", row.kind === "task" ? row.id.slice(5) : null], project,
             ["Создано", row.created_at ? date(row.created_at) : null]],
         };
       case "messages":

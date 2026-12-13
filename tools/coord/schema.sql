@@ -362,7 +362,7 @@ BEGIN
         WHEN NEW.status = 'accepted' THEN 'accepted'
         WHEN NEW.status = 'cancelled' THEN 'cancelled'
         WHEN NEW.revision > OLD.revision AND OLD.status = 'failed' THEN 'retried'
-        WHEN NEW.revision > OLD.revision AND NEW.status = 'running' THEN 'revised'
+        WHEN NEW.revision > OLD.revision AND NEW.status IN ('running', 'start') THEN 'revised'
         ELSE 'status'
     END, NEW.status, OLD.status, NEW.revision);
 END;

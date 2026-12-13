@@ -94,11 +94,11 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
 
     async function captureUsage(sessionID: string, known?: OpenCodeSession) {
       try {
-        const sampledAt = Date.now();
+        const observedAt = Date.now();
         const session = known ?? await ctx.session.get({ sessionID }, { signal: AbortSignal.timeout(4_000) });
         const model = session.model;
         await request("budget-record", {
-          session_id: sessionID, sampled_at: sampledAt, cost_usd: session.cost,
+          session_id: sessionID, sampled_at: observedAt, cost_usd: session.cost,
           input_tokens: session.tokens.input, output_tokens: session.tokens.output,
           reasoning_tokens: session.tokens.reasoning, cache_read_tokens: session.tokens.cache.read,
           cache_write_tokens: session.tokens.cache.write, busy_at: session.time.busy, idle_at: session.time.idle,
@@ -323,7 +323,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
     async function messageTool(operation: string, input: object, context: ToolContext) {
       const session = await ctx.session.get({ sessionID: context.sessionID });
       if (session.parentID) {
-        throw new Error("Переписка Coord доступна основным сессиям.");
+        throw new Error("Для этого действия нужна основная сессия Coord.");
       }
       return tool(operation, input, context);
     }
