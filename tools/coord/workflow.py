@@ -13,6 +13,7 @@ from typing import Iterator
 import acceptance as verification
 from core import Conflict, Forbidden, Invalid, NotFound, Store, iso_now, new_id, now_ts
 from integration_queue import integration
+from task_context import assemble
 from workspaces import WorkspaceManager, active_checkout_tasks, workspace_for_task
 from worktrees import allocation, canonical, checkout, prepare_worktree, remove_worktree
 
@@ -237,6 +238,45 @@ class Workflow:
                 )
             return {"id": task["id"], "checkpoint": point}
 
+    @staticmethod
+    def delegation_parent(db: sqlite3.Connection, data: dict) -> sqlite3.Row | None:
+        parent = db.execute(
+            "SELECT * FROM coord_workflow_tasks WHERE session_id = ?",
+            (data["session"],),
+        ).fetchone()
+        if not parent and data["agent"] != "coord-coordinator":
+            raise Forbidden(
+                "Select the Coord coordinator or delegate from a running Coord task"
+            )
+        if parent and (
+            parent["status"] != "running" or parent["role"] != data["agent"]
+        ):
+            raise Forbidden("Only the active primary role can delegate from its task")
+        return parent
+
+    def context(self, data: dict) -> dict:
+        origin = message_string(data.get("origin"), 8_192, "origin")
+        for field in ("directory", "workspace_id"):
+            if field in data:
+                message_string(data[field], 8_192, field)
+        with self.store._conn() as db:
+            parent = self.delegation_parent(db, data)
+            coordinator = parent["coordinator"] if parent else data["session"]
+            selection = data
+            if "workspace_id" not in data and "directory" not in data:
+                selection = {
+                    **data,
+                    "directory": parent["directory"] if parent else origin,
+                }
+            directory, root, git_dir, _, _ = workspace_for_task(
+                db, selection, coordinator
+            )
+            if (parent and parent["git_dir"] != git_dir) or (
+                canonical(origin) != directory and checkout(origin)[1] != git_dir
+            ):
+                raise Forbidden("Context must stay in the current Git repository")
+            return assemble(db, root, directory, git_dir, data)
+
     def create(self, data: dict) -> dict:
         role = data.get("role")
         if role not in ROLES:
@@ -258,19 +298,7 @@ class Workflow:
             if existing:
                 return self.tasks_with_dependencies(db, task_id=existing["id"])[0]
             requester = data["session"]
-            parent = db.execute(
-                "SELECT * FROM coord_workflow_tasks WHERE session_id = ?", (requester,)
-            ).fetchone()
-            if not parent and data["agent"] != "coord-coordinator":
-                raise Forbidden(
-                    "Select the Coord coordinator or delegate from a running Coord task"
-                )
-            if parent and (
-                parent["status"] != "running" or parent["role"] != data["agent"]
-            ):
-                raise Forbidden(
-                    "Only the active primary role can delegate from its task"
-                )
+            parent = self.delegation_parent(db, data)
             if parent and parent["role"] == role:
                 raise Invalid("Delegate to a different Coord role")
             coordinator = parent["coordinator"] if parent else requester
@@ -1053,6 +1081,7 @@ class Workflow:
             "workspace-candidates": self.workspaces.recovery_candidates,
             "workspace-recover": self.workspaces.recover,
             "workspace-remove": self.workspaces.remove,
+            "context": self.context,
             "create": self.create,
             "checkpoint": self.checkpoint,
             "stopped": self.stopped,
