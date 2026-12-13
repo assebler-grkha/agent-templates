@@ -298,3 +298,36 @@ CREATE TABLE IF NOT EXISTS coord_task_scheduling (
     awaiting_slot INTEGER NOT NULL DEFAULT 0 CHECK (awaiting_slot IN (0, 1)),
     bypasses INTEGER NOT NULL DEFAULT 0 CHECK (bypasses >= 0)
 );
+
+CREATE TABLE IF NOT EXISTS coord_budget_limits (
+    coordinator TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    tokens INTEGER,
+    cost_usd REAL,
+    active_ms INTEGER,
+    PRIMARY KEY (coordinator, origin)
+);
+
+CREATE TABLE IF NOT EXISTS coord_budget_sessions (
+    session_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
+    sampled_at INTEGER,
+    unavailable INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0,
+    model TEXT,
+    mixed_model INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS coord_budget_task ON coord_budget_sessions(task_id);
+
+CREATE TABLE IF NOT EXISTS coord_budget_executions (
+    session_id TEXT NOT NULL REFERENCES coord_budget_sessions(session_id),
+    started_at INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    finished INTEGER NOT NULL,
+    PRIMARY KEY (session_id, started_at)
+);

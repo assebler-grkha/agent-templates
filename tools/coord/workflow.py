@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Iterator
 
 import acceptance as verification
+import budgets
 import scheduling
 from conflicts import declarations, inspect_conflicts, task_ids
 from core import Conflict, Forbidden, Invalid, NotFound, Store, iso_now, new_id, now_ts
@@ -343,6 +344,11 @@ class Workflow:
                         for field in ("description", "context", "rules", "acceptance")
                     },
                     **declarations(data),
+                    **(
+                        {"model": budgets.model_ref(data["model"])}
+                        if "model" in data
+                        else {}
+                    ),
                 },
                 ensure_ascii=False,
             )
@@ -410,7 +416,9 @@ class Workflow:
 
     def dispatch(self, origin: str) -> dict:
         with self.transaction() as db:
-            row = scheduling.next_task(db, canonical(origin))
+            origin = canonical(origin)
+            blocked = budgets.blocked_scopes(db, origin)
+            row = scheduling.next_task(db, origin, blocked)
             if not row:
                 return {"task": None}
             task = verification.attach(db, dict(row))
@@ -442,7 +450,7 @@ class Workflow:
                 except (Conflict, subprocess.TimeoutExpired) as error:
                     self.fail(db, task, str(error))
                     return {"task": None}
-                scheduling.admit(db, row)
+                scheduling.admit(db, row, blocked)
             if task["status"] == "queued":
                 db.execute(
                     "UPDATE coord_workflow_tasks SET status = 'creating' WHERE id = ?",
@@ -463,6 +471,7 @@ class Workflow:
             if revision is not None:
                 self.check_revision(task, revision)
             if task["session_id"] == session:
+                budgets.remember(db, task_id, session)
                 return task
             if task["status"] != "creating":
                 raise Conflict("Task is not waiting for a session")
@@ -470,6 +479,7 @@ class Workflow:
                 "UPDATE coord_workflow_tasks SET session_id = ?, status = 'start', error = NULL WHERE id = ?",
                 (session, task_id),
             )
+            budgets.remember(db, task_id, session)
             previous = self.recovery(db, task_id).get("replaced_session")
             if previous:
                 db.execute(
@@ -671,16 +681,18 @@ class Workflow:
             }
 
     @staticmethod
-    def pending_direct_messages(db: sqlite3.Connection, origin: str) -> list[dict]:
+    def pending_direct_messages(
+        db: sqlite3.Connection, origin: str, blocked: dict[str, list[str]]
+    ) -> list[dict]:
         rows = db.execute(
-            """SELECT m.id, m.task_id, m.recipient, m.text, m.from_address, m.git_dir
+            """SELECT m.id, m.task_id, m.recipient, m.text, m.from_address, m.git_dir, m.coordinator
                FROM coord_workflow_direct_messages m
                JOIN coord_workflow_tasks t ON t.id = m.task_id
                WHERE t.coordinator_directory = ? AND t.coordinator = m.coordinator
                  AND t.git_dir = m.git_dir AND m.state = 'pending' AND m.retry_after <= ?
                  AND (m.recipient = m.coordinator OR
                       (m.recipient = t.session_id AND t.status IN (?, ?)))
-               ORDER BY m.seq LIMIT 20""",
+               ORDER BY m.seq""",
             (origin, now_ts(), *MESSAGE_STATES),
         ).fetchall()
         if not rows:
@@ -699,7 +711,11 @@ class Workflow:
             )
             for row in rows
             if row["git_dir"] == git_dir
-        ]
+            and (
+                row["recipient"] == row["coordinator"]
+                or row["coordinator"] not in blocked
+            )
+        ][:20]
 
     @staticmethod
     def settle_direct_message(
@@ -751,6 +767,7 @@ class Workflow:
 
     @staticmethod
     def detach_session(db, task: dict) -> None:
+        budgets.remember(db, task["id"], task["session_id"])
         db.execute(
             """INSERT INTO coord_workflow_recovery (task_id, session_generation, replaced_session)
                VALUES (?,2,?) ON CONFLICT (task_id) DO UPDATE SET
@@ -787,6 +804,7 @@ class Workflow:
                 raise Conflict(
                     "Save a checkpoint for this revision before replacing the executor"
                 )
+            budgets.require_available(db, task)
             db.execute(
                 "INSERT INTO coord_pending_handoffs (task_id, revision, session_id) VALUES (?,?,?)",
                 (task["id"], task["revision"], task["session_id"]),
@@ -970,6 +988,7 @@ class Workflow:
                     )
                 return task
             if action == "retry" and task["status"] == "failed":
+                budgets.require_available(db, task)
                 return self.retry(db, task)
             if action == "cancel" and task["status"] in {
                 "queued",
@@ -1004,6 +1023,7 @@ class Workflow:
                 revision_text = data.get("text", "").strip()
                 if not revision_text:
                     raise Invalid("Describe the revision")
+                budgets.require_available(db, task)
                 self.revise(db, task, revision_text)
             else:
                 raise Invalid("Unknown task decision")
@@ -1012,13 +1032,15 @@ class Workflow:
     @staticmethod
     def revise(db, task: dict, revision_text: str) -> None:
         policy = scheduling.rule(db, task["coordinator"], task["coordinator_directory"])
-        queue_revision = (
-            task["status"] == "reported"
-            and policy
-            and (
-                policy["paused"]
-                or policy["max_parallel"] is not None
-                or policy["max_depth"] is not None
+        constrained = policy and (
+            policy["paused"]
+            or policy["max_parallel"] is not None
+            or policy["max_depth"] is not None
+        )
+        queue_revision = task["status"] == "reported" and (
+            constrained
+            or budgets.configured(
+                db, task["coordinator"], task["coordinator_directory"]
             )
         )
         notice = None if queue_revision else new_id("notice")
@@ -1152,6 +1174,24 @@ class Workflow:
         if handler:
             return handler(data)
         match operation:
+            case "budget":
+                with self.transaction() as db:
+                    return budgets.report(db, canonical(data["origin"]), data)
+            case "budget-sessions":
+                coordinator = data.get("session")
+                if coordinator is not None and data.get("agent") != "coord-coordinator":
+                    raise Forbidden("Only the coordinator can refresh the budget")
+                with self.store._conn() as db:
+                    return {
+                        "sessions": budgets.watch(
+                            db, canonical(data["origin"]), coordinator
+                        )
+                    }
+            case "budget-record":
+                with self.transaction() as db:
+                    return {
+                        "recorded": budgets.record(db, canonical(data["origin"]), data)
+                    }
             case "dispatch":
                 return self.dispatch(data["origin"])
             case "bind":
@@ -1184,8 +1224,9 @@ class Workflow:
                     }
                 case "notifications":
                     origin = canonical(data["origin"])
+                    blocked = budgets.blocked_scopes(db, origin)
                     notices = db.execute(
-                        """SELECT m.* FROM coord_workflow_messages m JOIN coord_workflow_tasks t ON t.id = m.task_id
+                        """SELECT m.*, t.coordinator FROM coord_workflow_messages m JOIN coord_workflow_tasks t ON t.id = m.task_id
                            WHERE t.coordinator_directory = ? AND m.delivered = 0 AND m.retry_after <= ?
                            AND NOT EXISTS (SELECT 1 FROM coord_pending_handoffs h WHERE h.session_id = m.recipient)
                            AND NOT EXISTS (SELECT 1 FROM coord_workflow_recovery r WHERE r.replaced_session = m.recipient)
@@ -1194,12 +1235,21 @@ class Workflow:
                                 JOIN coord_task_scheduling s ON s.task_id = worker.id
                                 WHERE worker.session_id = m.recipient AND s.awaiting_slot = 1
                             )
-                           ORDER BY m.rowid LIMIT 20""",
+                           ORDER BY m.rowid""",
                         (origin, now_ts()),
                     )
                     return {
-                        "notifications": [dict(row) for row in notices]
-                        + self.pending_direct_messages(db, origin)
+                        "notifications": [
+                            {
+                                key: value
+                                for key, value in dict(row).items()
+                                if key != "coordinator"
+                            }
+                            for row in notices
+                            if row["recipient"] == row["coordinator"]
+                            or row["coordinator"] not in blocked
+                        ][:20]
+                        + self.pending_direct_messages(db, origin, blocked)
                     }
                 case "ack":
                     if data["id"].startswith("direct-"):

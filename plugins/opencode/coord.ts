@@ -21,6 +21,7 @@ type Task = { id: string; title: string; status: string; directory: string; role
 type Notice = { id: string; task_id: string; recipient: string; text: string; from_address?: string };
 type Workspace = { id: string; directory: string; status: string };
 type RecoveryCandidate = { id: string; name: string; coordinator: string };
+type BudgetModel = { provider_id: string; id: string };
 
 function openCodeID(prefix: "ses" | "msg", key: string) {
   return `${prefix}_${createHash("sha256").update(key).digest("hex").slice(0, 26)}`;
@@ -55,6 +56,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
     let startDaemon: Promise<unknown> | undefined;
     let daemonWasReady = false;
     let reconciledAt = 0;
+    const assignedSessions = new Set<string>();
     const lifetime = new AbortController();
 
     async function request<T>(operation: string, input: object = {}, start = false): Promise<T> {
@@ -88,26 +90,49 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       return body as T;
     }
 
+    type OpenCodeSession = Awaited<ReturnType<typeof ctx.session.get>>;
+
+    async function captureUsage(sessionID: string, known?: OpenCodeSession) {
+      try {
+        const sampledAt = Date.now();
+        const session = known ?? await ctx.session.get({ sessionID }, { signal: AbortSignal.timeout(4_000) });
+        const model = session.model;
+        await request("budget-record", {
+          session_id: sessionID, sampled_at: sampledAt, cost_usd: session.cost,
+          input_tokens: session.tokens.input, output_tokens: session.tokens.output,
+          reasoning_tokens: session.tokens.reasoning, cache_read_tokens: session.tokens.cache.read,
+          cache_write_tokens: session.tokens.cache.write, busy_at: session.time.busy, idle_at: session.time.idle,
+          model: model && { provider_id: model.providerID, id: model.id, variant: model.variant },
+        });
+      } catch (error) {
+        if (missingSession(error)) {
+          await request("budget-record", { session_id: sessionID, unavailable: true }).catch((failure: unknown) => {
+            if (daemonWasReady) console.warn(`[Coord] Budget: ${String(failure)}`);
+          });
+        } else if (daemonWasReady) {
+          console.warn(`[Coord] Budget: ${String(error)}`);
+        }
+      }
+    }
+
+    async function refreshUsage(actor?: { session: string; agent: string }) {
+      const { sessions } = await request<{ sessions: string[] }>("budget-sessions", actor, Boolean(actor));
+      for (let offset = 0; offset < sessions.length; offset += 8) {
+        await Promise.all(sessions.slice(offset, offset + 8).map((id) => captureUsage(id)));
+      }
+    }
+
     async function processTask(task: Task) {
+      const brief = JSON.parse(task.brief) as {
+        description: string; context: string; rules: string; acceptance: string; model?: BudgetModel | null;
+        work_areas?: string[]; contracts?: { name: string; role: "producer" | "consumer"; version: string; path: string }[];
+      };
       if (!task.session_id) {
         const generation = task.session_generation ?? 1;
         const sessionID = openCodeID("ses", generation === 1 ? task.id : `${task.id}:${generation}`);
         const session = await ctx.session.get({ sessionID }).catch(async (error: unknown) => {
           if (!missingSession(error)) throw error;
-          const parent = await ctx.session.get({ sessionID: task.requester }).catch((error: unknown) => {
-            if (task.requester === task.coordinator || !missingSession(error)) throw error;
-            return ctx.session.get({ sessionID: task.coordinator });
-          });
-          let model = parent.model;
-          if (!model && parent.agent) {
-            model = (await ctx.agent.get({ agentID: parent.agent })).data.model;
-          }
-          if (!model) {
-            const messages = await ctx.session.context({ sessionID: parent.id });
-            const reply = [...messages].reverse().find((message) =>
-              message.type === "assistant" && (!parent.agent || message.agent === parent.agent));
-            if (reply?.type === "assistant") model = reply.model;
-          }
+          const model = await taskModel(task, brief.model);
           if (!model) throw new Error("Выберите модель в сессии, создавшей задачу Coord, и повторите запуск");
           try {
             return await ctx.session.create({
@@ -129,12 +154,10 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           throw new Error("OpenCode returned a session that does not match the Coord task");
         }
         await request("bind", { id: task.id, session: session.id, revision: task.revision });
+        assignedSessions.add(session.id);
+        await captureUsage(session.id, session);
         return;
       }
-      const brief = JSON.parse(task.brief) as {
-        description: string; context: string; rules: string; acceptance: string;
-        work_areas?: string[]; contracts?: { name: string; role: "producer" | "consumer"; version: string; path: string }[];
-      };
       await ctx.session.prompt({
         sessionID: task.session_id,
         id: openCodeID("msg", task.revision === 1 ? task.id : `${task.id}:${task.revision}`),
@@ -172,6 +195,28 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       await request("started", { id: task.id, revision: task.revision });
     }
 
+    async function taskModel(task: Task, requested?: BudgetModel | null) {
+      if (requested) {
+        const { data } = await ctx.model.list({ location: { directory: task.directory } });
+        const selected = data.find((model) => model.providerID === requested.provider_id && model.id === requested.id);
+        if (!selected) throw new Error(`Модель ${requested.provider_id}/${requested.id} недоступна.`);
+        return { id: selected.id, providerID: selected.providerID };
+      }
+      const parent = await ctx.session.get({ sessionID: task.requester }).catch((error: unknown) => {
+        if (task.requester === task.coordinator || !missingSession(error)) throw error;
+        return ctx.session.get({ sessionID: task.coordinator });
+      });
+      if (parent.model) return parent.model;
+      if (parent.agent) {
+        const model = (await ctx.agent.get({ agentID: parent.agent })).data.model;
+        if (model) return model;
+      }
+      const messages = await ctx.session.context({ sessionID: parent.id });
+      const reply = [...messages].reverse().find((message) =>
+        message.type === "assistant" && (!parent.agent || message.agent === parent.agent));
+      return reply?.type === "assistant" ? reply.model : undefined;
+    }
+
     async function stopSessionTree(sessionID: string, signal: AbortSignal) {
       await ctx.session.interrupt({ sessionID, resume: false }, { signal });
       let cursor: string | undefined;
@@ -191,12 +236,17 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       const { tasks } = await request<{ tasks: Task[] }>("active");
       const checkExistence = Date.now() - reconciledAt >= 15_000;
       for (const task of tasks) {
+        if (task.session_id) assignedSessions.add(task.session_id);
         if (!task.session_id || (task.status !== "stopping" && !checkExistence)) continue;
         try {
           // Check the assigned session separately so a missing descendant cannot release its parent's reservation.
-          await ctx.session.get({ sessionID: task.session_id });
+          const session = await ctx.session.get({ sessionID: task.session_id });
+          if (checkExistence) await captureUsage(task.session_id, session);
         } catch (error) {
-          if (missingSession(error)) await request("session-ended", { session: task.session_id, deleted: true });
+          if (missingSession(error)) {
+            await request("budget-record", { session_id: task.session_id, unavailable: true });
+            await request("session-ended", { session: task.session_id, deleted: true });
+          }
           else console.warn(`[Coord] ${task.id}: ${String(error)}`);
           continue;
         }
@@ -204,6 +254,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         try {
           const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(5_000)]);
           await stopSessionTree(task.session_id, signal);
+          await captureUsage(task.session_id);
           await request("stopped", { id: task.id, session: task.session_id, revision: task.revision });
         } catch (error) {
           console.warn(`[Coord] ${task.id}: ${String(error)}`);
@@ -213,6 +264,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
     }
 
     async function tick() {
+      await refreshUsage();
       const queued = await request<{ task: Task | null }>("dispatch");
       const task = queued.task;
       if (task) {
@@ -220,6 +272,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           await processTask(task);
         } catch (error) {
           if (task.session_id && missingSession(error) && await sessionDeleted(task.session_id)) {
+            await request("budget-record", { session_id: task.session_id, unavailable: true });
             await request("session-ended", { session: task.session_id, deleted: true });
           } else {
             await request("failed", { id: task.id, revision: task.revision, message: String(error) });
@@ -356,6 +409,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
     const verdict = { type: "string", enum: ["pass", "fail"] };
     const details = { ...string, minLength: 1, maxLength: 4096 };
     const toolOptions = { namespace: "coord", codemode: false };
+    const limit = { type: ["integer", "null"], minimum: 0 };
     await ctx.tool.transform((editor) => {
       editor.namespace({ name: "coord", description: "Делегирование задач основным агентам OpenCode" });
       editor.add({
@@ -386,6 +440,8 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         input: input({ role: { type: "string", enum: roles }, title: string, description: string,
           context: string, rules: string, acceptance: string, directory: string, workspace_id: string,
           worktree: { type: "boolean" }, base: string,
+          model: { ...input({ provider_id: string, id: string }, ["provider_id", "id"]),
+            description: "Явный выбор модели для этой задачи. Без поля наследуется модель вызывающей сессии." },
           depends_on: { type: "array", items: { type: "string", minLength: 1 }, uniqueItems: true,
             description: "ID существующих задач того же координатора в том же Git-репозитории." },
           acceptance_checks: { type: "array", maxItems: 20, items: input({
@@ -405,6 +461,22 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         },
           ["role", "title", "description", "acceptance"]),
         execute: (args, context) => tool("create", args as object, context),
+      });
+      editor.add({
+        name: "budget",
+        description: "Показать расходы по задачам и ролям. Только для координатора. limits меняет явные накопительные лимиты, null снимает отдельный лимит. compare сверяет от 2 до 10 задач с одинаковой постановкой в отдельных worktree на одной базе.",
+        options: toolOptions,
+        input: input({
+          limits: input({ tokens: limit, cost_usd: { ...limit, type: ["number", "null"] }, active_ms: limit }, []),
+          task_id: string, compare: { type: "array", items: string, minItems: 2, maxItems: 10, uniqueItems: true },
+        }, []),
+        execute: async (args, context) => {
+          if (context.agent !== "coord-coordinator" || (await ctx.session.get({ sessionID: context.sessionID })).parentID) {
+            throw new Error("Бюджет доступен основной сессии координатора.");
+          }
+          await refreshUsage({ session: context.sessionID, agent: context.agent });
+          return tool("budget", args as object, context);
+        },
       });
       editor.add({
         name: "conflicts",
@@ -550,7 +622,10 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
             ["task_id", "revision", "status", "details"]),
             description: "Для coord-reviewer. ID и текущая ревизия проверяемой задачи, заключение и доказательства." } },
         ["id", "revision", "kind", "text"]),
-        execute: (args, context) => tool("report", args as object, context),
+        execute: async (args, context) => {
+          if (roles.includes(context.agent)) await captureUsage(context.sessionID);
+          return tool("report", args as object, context);
+        },
       });
       editor.add({
         name: "decide", description: "Принять результат, вернуть на доработку, отменить или повторить неудачный запуск.",
@@ -565,6 +640,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
             if (task?.session_id && task.status === "reported") {
               await ctx.session.wait({ sessionID: task.session_id }, { signal: context.signal })
                 .catch((error: unknown) => { if (!missingSession(error)) throw error; });
+              await captureUsage(task.session_id);
             }
           }
           if (decision.action === "retry") {
@@ -578,8 +654,10 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
               if (session && sessionBusy(session.time)) {
                 throw new Error("Сессия ещё выполняется. Дождись завершения хода перед повтором.");
               }
+              await captureUsage(task.session_id);
             }
           }
+          if (decision.action === "retry" || decision.action === "revise") await refreshUsage();
           return tool("decide", decision, context);
         },
       });
@@ -599,7 +677,10 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         name: "handoff", description: "Остановить исполнителя и продолжить с текущей контрольной точки в новой сессии той же роли. Только по решению координатора.",
         options: toolOptions,
         input: input({ id: string, revision }, ["id", "revision"]),
-        execute: (args, context) => tool("handoff", args as object, context),
+        execute: async (args, context) => {
+          await refreshUsage();
+          return tool("handoff", args as object, context);
+        },
       });
       editor.add({
         name: "cleanup", description: "Убрать чистый worktree Coord после интеграции ветки. Проверь, что исполнитель закончил ход.",
@@ -615,6 +696,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
             if (session && sessionBusy(session.time)) {
               throw new Error("Сессия ещё выполняется. Дождись завершения хода.");
             }
+            await captureUsage(task.session_id);
           }
           return tool("cleanup", { id: taskID }, context);
         },
@@ -625,8 +707,21 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
     void (async () => {
       try {
         for await (const event of ctx.event.subscribe({
-          types: ["session.deleted", "session.execution.failed"], signal: lifetime.signal,
+          types: ["session.deleted", "session.execution.succeeded", "session.execution.failed",
+            "session.execution.interrupted"], signal: lifetime.signal,
         })) {
+          const sessionID = event.data.sessionID;
+          if (assignedSessions.has(sessionID)) {
+            if (event.type === "session.deleted") {
+              assignedSessions.delete(sessionID);
+              await request("budget-record", { session_id: sessionID, unavailable: true }).catch((error: unknown) => {
+                if (daemonWasReady) console.warn(`[Coord] Budget: ${String(error)}`);
+              });
+            } else {
+              await captureUsage(sessionID);
+            }
+          }
+          if (event.type !== "session.deleted" && event.type !== "session.execution.failed") continue;
           await request("session-ended", { session: event.data.sessionID, deleted: event.type === "session.deleted" })
             .then(schedule, (error: unknown) => {
               if (daemonWasReady) console.warn(`[Coord] Session event: ${String(error)}`);
