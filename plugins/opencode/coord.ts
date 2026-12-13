@@ -493,6 +493,32 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         },
       });
       editor.add({
+        name: "decision",
+        description: "Реестр архитектурных решений проекта для основной сессии координатора. list показывает действующие решения, history включает историю. record фиксирует согласованное решение. При review_required разберите совпадения ключа или компонентов, затем передайте ID из candidates в reviewed_conflicts и укажите итог разбора в review_note. В list можно открыть решение по decision_key. Укажите в replaces ID решений для замены. Действующее решение с тем же ключом обязательно включить в replaces.",
+        options: toolOptions,
+        input: input({
+          action: { type: "string", enum: ["list", "record"] },
+          decision_key: { ...string, minLength: 1, maxLength: 128 },
+          decision: { ...string, minLength: 1, maxLength: 2048 },
+          reason: { ...string, minLength: 1, maxLength: 2048 },
+          components: { type: "array", minItems: 1, maxItems: 20, uniqueItems: true,
+            items: { ...string, minLength: 1, maxLength: 128 } },
+          replaces: { type: "array", maxItems: 100, uniqueItems: true,
+            items: { ...string, minLength: 1, maxLength: 128 } },
+          reviewed_conflicts: { type: "array", maxItems: 100, uniqueItems: true,
+            items: { ...string, minLength: 1, maxLength: 128 } },
+          review_note: { ...string, minLength: 1, maxLength: 2048 },
+          history: { type: "boolean" },
+          offset: { type: "integer", minimum: 0, maximum: 1000000 },
+        }, ["action"]),
+        execute: (args, context) => {
+          if (context.agent !== "coord-coordinator") {
+            throw new Error("Архитектурные решения ведёт координатор.");
+          }
+          return messageTool("decision", args as object, context);
+        },
+      });
+      editor.add({
         name: "workspace_create", description: "Создать именованное рабочее пространство Coord для последовательных задач. Укажите каталог репозитория и при необходимости базовую ветку, например refs/heads/main.",
         options: toolOptions, input: input({ name: string, directory: string, base: string }, ["name", "directory"]),
         execute: (args, context) => tool("workspace-create", args as object, context),

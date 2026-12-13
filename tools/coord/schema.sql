@@ -332,6 +332,26 @@ CREATE TABLE IF NOT EXISTS coord_budget_executions (
     PRIMARY KEY (session_id, started_at)
 );
 
+CREATE TABLE IF NOT EXISTS coord_decisions (
+    id TEXT PRIMARY KEY,
+    project_directory TEXT NOT NULL,
+    decision_key TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    components TEXT NOT NULL,
+    replaces TEXT NOT NULL,
+    reviewed_conflicts TEXT NOT NULL,
+    review_note TEXT,
+    coordinator TEXT NOT NULL,
+    request_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    superseded_by TEXT REFERENCES coord_decisions(id) DEFERRABLE INITIALLY DEFERRED,
+    UNIQUE (project_directory, request_key)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS coord_decisions_active_key
+ON coord_decisions(project_directory, decision_key) WHERE superseded_by IS NULL;
+
 CREATE TABLE IF NOT EXISTS coord_workflow_activity (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id) ON DELETE CASCADE,
