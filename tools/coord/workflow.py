@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Iterator
 
 from core import Conflict, Forbidden, Invalid, NotFound, Store, iso_now, new_id, now_ts
+from integration_queue import integration
 from workspaces import WorkspaceManager, active_checkout_tasks, workspace_for_task
 from worktrees import allocation, canonical, checkout, prepare_worktree, remove_worktree
 
@@ -940,6 +941,8 @@ class Workflow:
             }
 
     def handle(self, operation: str, data: dict) -> dict:
+        if operation == "integration":
+            return integration(self.workspaces, data)
         handlers = {
             "workspace-create": self.workspaces.create,
             "workspace-list": self.workspaces.list,

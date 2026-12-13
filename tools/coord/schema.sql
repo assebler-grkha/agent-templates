@@ -73,6 +73,15 @@ CREATE TABLE IF NOT EXISTS coord_workspaces (
 CREATE UNIQUE INDEX IF NOT EXISTS coord_workspace_name
     ON coord_workspaces(coordinator, git_dir, name_key) WHERE status <> 'removed';
 
+CREATE TABLE IF NOT EXISTS coord_integration_queues (
+    workspace_id TEXT PRIMARY KEY REFERENCES coord_workspaces(id),
+    items TEXT NOT NULL,
+    head TEXT NOT NULL,
+    state TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    error TEXT
+);
+
 CREATE TABLE IF NOT EXISTS coord_workspace_create_requests (
     coordinator TEXT NOT NULL,
     request_key TEXT NOT NULL,
