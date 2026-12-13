@@ -1,6 +1,6 @@
 import type { Plugin, PluginModule } from "@opencode-ai/plugin";
-import { existsSync } from "node:fs";
-import { join, basename, dirname } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { join, basename, dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
@@ -16,37 +16,21 @@ function resolveInit(): InitTarget | null {
   const override = process.env.AGENT_INIT_SCRIPT;
   if (override && existsSync(override)) {
     const psStyle = override.toLowerCase().endsWith(".ps1");
-    return { script: override, shell: psStyle ? "powershell.exe" : "bash", psStyle };
+    const shell = psStyle ? (process.platform === "win32" ? "powershell.exe" : "pwsh") : "bash";
+    return { script: resolve(override), shell, psStyle };
   }
-  // 2. scripts/ dir next to the plugin: plugins/opencode/ -> ../../scripts/
-  let dir: string | null = null;
-  try {
-    const here = fileURLToPath(import.meta.url);
-    const candidate = join(dirname(here), "..", "..", "scripts");
-    if (existsSync(candidate)) dir = candidate;
-  } catch {
-    // ignore, runtime fallback below
+  if (override) console.warn("[auto-init] AGENT_INIT_SCRIPT does not point to an existing script");
+  const dirs = [join(homedir(), ".agent-templates", "scripts")];
+  if (import.meta.url.startsWith("file:")) {
+    dirs.unshift(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "scripts"));
   }
-  // 3. Installer runtime copy (~/.agent-templates/scripts/): install.ps1 /
-  // install.sh deploy the scripts there, while the plugin file itself is
-  // deployed to ~/.config/opencode/plugins/ where the ../../scripts layout
-  // above resolves to a nonexistent ~/.config/scripts.
-  if (!dir) {
-    const runtime = join(homedir(), ".agent-templates", "scripts");
-    if (existsSync(runtime)) dir = runtime;
+  const windows = process.platform === "win32";
+  for (const dir of dirs) {
+    const ps = { script: join(dir, "init-workspace.ps1"), shell: windows ? "powershell.exe" : "pwsh", psStyle: true };
+    const sh = { script: join(dir, "init-workspace.sh"), shell: "bash", psStyle: false };
+    const target = (windows ? [ps, sh] : [sh, ps]).find(({ script }) => existsSync(script));
+    if (target) return target;
   }
-  const ps1 = dir ? join(dir, "init-workspace.ps1") : null;
-  const sh = dir ? join(dir, "init-workspace.sh") : null;
-  const ps1Exists = ps1 !== null && existsSync(ps1);
-  const shExists = sh !== null && existsSync(sh);
-  // Windows prefers .ps1; POSIX prefers .sh with pwsh+.ps1 fallback
-  if (process.platform === "win32") {
-    if (ps1Exists) return { script: ps1, shell: "powershell.exe", psStyle: true };
-    if (shExists) return { script: sh, shell: "bash", psStyle: false };
-    return null;
-  }
-  if (shExists) return { script: sh, shell: "bash", psStyle: false };
-  if (ps1Exists) return { script: ps1, shell: "pwsh", psStyle: true };
   return null;
 }
 
@@ -93,11 +77,14 @@ function runInitScript(target: InitTarget, targetPath: string, projectName: stri
     let stderr = "";
 
     const timer = setTimeout(() => {
-      try { child.kill(); } catch { /* noop */ }
+      try {
+        child.kill();
+      } catch (error) {
+        console.warn("[auto-init] Could not stop the timed-out initializer:", error);
+      }
       done({ code: -2, stdout, stderr: `${stderr}\n[auto-init] timeout ${timeoutMs}ms`.trim() });
     }, timeoutMs);
-    // biome-ignore lint: timer ref unref for Bun/Node compatibility
-    (timer as unknown as { unref?: () => void }).unref?.();
+    if (typeof timer === "object" && "unref" in timer) timer.unref();
 
     child.stdout.on("data", (chunk) => {
       stdout += chunk.toString();
@@ -111,8 +98,8 @@ function runInitScript(target: InitTarget, targetPath: string, projectName: stri
       done({ code: -1, stdout, stderr: err.message });
     });
 
-    child.on("close", (code) => {
-      done({ code: code ?? 0, stdout, stderr });
+    child.on("close", (code, signal) => {
+      done({ code: code ?? -1, stdout, stderr: signal ? `${stderr}\nStopped by ${signal}` : stderr });
     });
   });
 }
@@ -134,18 +121,17 @@ export const AutoInitPlugin: Plugin = async ({ directory }) => {
   const failedAt = new Map<string, number>();
   const FAILED_RETRY_MS = 60 * 60 * 1000; // one retry per hour, not per event
 
-  function extractSessionDir(event: unknown): string | undefined {
-    const p = (event as any)?.properties;
-    return (
-      p?.info?.directory ??
-      p?.directory ??
-      (event as any)?.directory ??
-      undefined
-    );
-  }
-
-  async function checkAndInit(targetDir: string | undefined | null) {
-    if (!targetDir || isIgnoredDir(targetDir)) return;
+  async function checkAndInit(directory: string) {
+    if (!isAbsolute(directory) || isIgnoredDir(directory)) return;
+    let targetDir: string;
+    try {
+      targetDir = realpathSync(directory);
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return;
+      console.warn("[auto-init] Could not resolve the project directory:", error);
+      return;
+    }
+    if (isIgnoredDir(targetDir)) return;
     if (checked.has(targetDir) || inFlight.has(targetDir)) return;
 
     const agentsPath = join(targetDir, "AGENTS.md");
@@ -194,10 +180,7 @@ export const AutoInitPlugin: Plugin = async ({ directory }) => {
     // (verified against the live event log) — do not re-add it.
     event: async ({ event }) => {
       if (event?.type === "session.created" || event?.type === "session.updated") {
-        const sessionDir = extractSessionDir(event);
-        if (sessionDir) {
-          await checkAndInit(sessionDir);
-        }
+        await checkAndInit(event.properties.info.directory);
       }
     },
   };

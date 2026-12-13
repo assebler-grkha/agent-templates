@@ -7,6 +7,7 @@ import http.server
 import json
 import os
 import secrets
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -27,7 +28,9 @@ from core import (
 )
 from workflow import Workflow
 
-RUNTIME_DIR = Path(os.environ.get("COORD_RUNTIME_DIR") or Path.home() / ".agent-templates" / "coord")
+RUNTIME_DIR = Path(
+    os.environ.get("COORD_RUNTIME_DIR") or Path.home() / ".agent-templates" / "coord"
+)
 RUNTIME_FILE = RUNTIME_DIR / "runtime.json"
 LOG_FILE = RUNTIME_DIR / "coordd.log"
 PANEL_DIR = Path(__file__).resolve().parent / "panel"
@@ -171,18 +174,32 @@ def compatible_runtime() -> Optional[Dict[str, Any]]:
     if not rt:
         return None
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{int(rt['port'])}/health", timeout=2.0) as response:
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{int(rt['port'])}/health", timeout=2.0
+        ) as response:
             health = json.load(response)
     except urllib.error.URLError:
         return None
-    if not isinstance(health, dict) or health.get("workflow_protocol") != WORKFLOW_PROTOCOL:
-        raise RuntimeError("The running Coord daemon uses an incompatible protocol. Stop it and start the updated daemon.")
+    if (
+        not isinstance(health, dict)
+        or health.get("workflow_protocol") != WORKFLOW_PROTOCOL
+    ):
+        raise RuntimeError(
+            "The running Coord daemon uses an incompatible protocol. Stop it and start the updated daemon."
+        )
     # A parallel starter can replace runtime.json before this health request completes.
     current = read_runtime()
-    if not current or current.get("port") != rt.get("port") or health.get("pid") != current.get("pid") or current.get("workflow_protocol") != WORKFLOW_PROTOCOL:
+    if (
+        not current
+        or current.get("port") != rt.get("port")
+        or health.get("pid") != current.get("pid")
+        or current.get("workflow_protocol") != WORKFLOW_PROTOCOL
+    ):
         raise RuntimeError("Coord runtime metadata does not match the running daemon.")
     if Path(current["db"]).resolve() != resolve_db_path().resolve():
-        raise RuntimeError("The running Coord daemon uses another database. Restart it with the requested database.")
+        raise RuntimeError(
+            "The running Coord daemon uses another database. Restart it with the requested database."
+        )
     return current
 
 
@@ -217,6 +234,25 @@ def ensure_daemon() -> Dict[str, Any]:
         if rt:
             return rt
     raise RuntimeError("coord daemon failed to start")
+
+
+def stop_daemon() -> bool:
+    runtime = read_runtime()
+    if not runtime:
+        return False
+    current = compatible_runtime()
+    if not current or runtime != current:
+        raise RuntimeError("Could not verify the running Coord daemon")
+    pid = int(current["pid"])
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/F"], capture_output=True, check=True
+        )
+    else:
+        os.kill(pid, signal.SIGTERM)
+    if read_runtime() == current:
+        RUNTIME_FILE.unlink(missing_ok=True)
+    return True
 
 
 def agent_auth(headers: Any) -> Optional[str]:
@@ -256,9 +292,12 @@ def read_json(handler: http.server.BaseHTTPRequestHandler) -> Dict[str, Any]:
     if not raw:
         return {}
     try:
-        return json.loads(raw.decode("utf-8"))
-    except Exception:
-        raise ValueError("invalid json")
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("invalid json") from error
+    if not isinstance(value, dict):
+        raise ValueError("a JSON object is required")
+    return value
 
 
 def send_json(
@@ -293,13 +332,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
         log(f"{self.address_string()} {fmt % args}")
 
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        path = getattr(self, "path", "").partition("?")[0]
+        self.log_message(
+            '"%s %s %s" %s %s', self.command, path, self.request_version, code, size
+        )
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
 
         if path == "/health":
-            send_json(self, 200, {"ok": True, "version": SCHEMA_VERSION, "workflow_protocol": WORKFLOW_PROTOCOL, "pid": os.getpid()})
+            send_json(
+                self,
+                200,
+                {
+                    "ok": True,
+                    "version": SCHEMA_VERSION,
+                    "workflow_protocol": WORKFLOW_PROTOCOL,
+                    "pid": os.getpid(),
+                },
+            )
             return
 
         # bootstrap
@@ -319,6 +373,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.send_header(
                     "Set-Cookie", f"coord_csrf={csrf}; Path=/; SameSite=Strict"
                 )
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 return
             sid = panel_session(self.headers)
@@ -357,11 +413,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 send_text(self, 404, "not found")
             return
 
-        if path == "/api/session":
+        if path.startswith("/api/"):
             sid = panel_session(self.headers)
             if not sid:
                 send_json(self, 401, {"error": "unauthorized"})
                 return
+
+        if path == "/api/session":
             workspaces = []
             try:
                 with STATE.store._conn() as c:  # type: ignore[attr-defined]
@@ -392,10 +450,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/board":
-            sid = panel_session(self.headers)
-            if not sid:
-                send_json(self, 401, {"error": "unauthorized"})
-                return
             ws = qs.get("workspace", [None])[0]
             if not ws:
                 send_json(self, 400, {"error": "workspace required"})
@@ -409,10 +463,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/approvals":
-            sid = panel_session(self.headers)
-            if not sid:
-                send_json(self, 401, {"error": "unauthorized"})
-                return
             ws = qs.get("workspace", [None])[0]
             if not ws:
                 send_json(self, 400, {"error": "workspace required"})
@@ -427,10 +477,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/policy":
-            sid = panel_session(self.headers)
-            if not sid:
-                send_json(self, 401, {"error": "unauthorized"})
-                return
             ws = qs.get("workspace", [None])[0]
             if not ws:
                 send_json(self, 400, {"error": "workspace required"})
@@ -444,7 +490,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/events":
-            # SSE
+            ws = qs.get("workspace", [None])[0]
+            if not ws:
+                send_json(self, 400, {"error": "workspace required"})
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
@@ -455,14 +504,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 since = int(qs.get("since", ["0"])[0])
             except ValueError:
                 since = 0
-            ws = qs.get("workspace", [None])[0]
             last = since
             try:
                 while True:
-                    if ws:
-                        evs = STATE.store.events_since(ws, last, 100)
-                    else:
-                        evs = []
+                    evs = STATE.store.events_since(ws, last, 100)
                     for e in evs:
                         payload = json.dumps(e, ensure_ascii=False)
                         self.wfile.write(
@@ -480,6 +525,122 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # agent endpoints are POST; GET not allowed here
         send_json(self, 404, {"error": "not found"})
 
+    @staticmethod
+    def agent_result(path: str, data: Dict[str, Any]) -> Dict[str, Any] | None:
+        store = STATE.store
+        match path:
+            case "/register":
+                return store.register_agent(
+                    data.get("agent_id", ""),
+                    data.get("workspace", ""),
+                    data.get("app", "unknown"),
+                    data.get("session_id"),
+                    data.get("label"),
+                    data.get("role"),
+                    data.get("capabilities"),
+                )
+            case "/heartbeat":
+                return store.heartbeat(data.get("agent_id", ""))
+            case "/send":
+                return store.send_message(
+                    workspace=data.get("workspace", ""),
+                    from_agent=data.get("from_agent", ""),
+                    to_agent=data.get("to_agent"),
+                    kind=data.get("kind", "notify"),
+                    summary=data.get("summary", ""),
+                    body=data.get("body"),
+                    thread_id=data.get("thread_id"),
+                    requires_ack=bool(data.get("requires_ack", False)),
+                    idempotency_key=data.get("idempotency_key"),
+                    hop_count=int(data.get("hop_count", 0)),
+                    priority=int(data.get("priority", 5)),
+                    expires_at=data.get("expires_at"),
+                )
+            case "/inbox":
+                r = store.inbox(
+                    data.get("agent_id", ""),
+                    wait=float(data.get("wait", 0.0)),
+                    limit=int(data.get("limit", 50)),
+                )
+                return {"messages": r}
+            case "/ack":
+                return store.ack(data.get("agent_id", ""), data.get("message_seqs", []))
+            case "/task/create":
+                return store.create_task(
+                    workspace=data.get("workspace", ""),
+                    title=data.get("title", ""),
+                    created_by=data.get("created_by", ""),
+                    body=data.get("body"),
+                    required_role=data.get("required_role"),
+                    priority=int(data.get("priority", 5)),
+                    risk=data.get("risk", "normal"),
+                    depends_on=data.get("depends_on"),
+                )
+            case "/task/claim":
+                return store.claim_task(
+                    data.get("task_id", ""),
+                    data.get("agent_id", ""),
+                    int(data.get("lease_s", 900)),
+                )
+            case "/task/update":
+                return store.update_task(
+                    data.get("task_id", ""),
+                    data.get("agent_id", ""),
+                    status=data.get("status"),
+                    note=data.get("note"),
+                    version=data.get("version"),
+                )
+            case "/task/complete":
+                return store.complete_task(
+                    data.get("task_id", ""),
+                    data.get("agent_id", ""),
+                    data.get("summary"),
+                )
+            case "/lock":
+                return store.acquire_lock(
+                    data.get("workspace", ""),
+                    data.get("resource", ""),
+                    data.get("agent_id", ""),
+                    int(data.get("ttl_s", 900)),
+                    data.get("reason"),
+                )
+            case "/unlock":
+                return store.release_lock(
+                    data.get("workspace", ""),
+                    data.get("resource", ""),
+                    data.get("agent_id", ""),
+                    int(data.get("token", 0)),
+                )
+            case "/check":
+                return store.check_lock(
+                    data.get("workspace", ""),
+                    data.get("resource", ""),
+                    data.get("agent_id", ""),
+                )
+            case "/approval/request":
+                return store.request_approval(
+                    data.get("workspace", ""),
+                    data.get("requested_by", ""),
+                    data.get("action", ""),
+                    data.get("risk", "normal"),
+                    data.get("details"),
+                    int(data.get("ttl_s", 900)),
+                )
+            case "/tasks":
+                r = store.list_tasks(data.get("workspace", ""), data.get("status"))
+                return {"tasks": r}
+            case "/who":
+                r = store.list_agents(data.get("workspace", ""))
+                return {"agents": r}
+            case "/events":
+                r = store.events_since(
+                    data.get("workspace", ""),
+                    int(data.get("since", 0)),
+                    int(data.get("limit", 100)),
+                )
+                return {"events": r}
+        return None
+
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = parsed.path
@@ -495,159 +656,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     result = Workflow(STATE.store, RUNTIME_DIR / "worktrees").handle(
                         path.removeprefix("/opencode/"), data
                     )
+                else:
+                    result = self.agent_result(path, data)
+                if result is not None:
+                    if path in {
+                        "/register",
+                        "/send",
+                        "/task/create",
+                        "/task/claim",
+                        "/task/update",
+                        "/task/complete",
+                        "/lock",
+                        "/unlock",
+                        "/approval/request",
+                    }:
+                        STATE.mark_dirty()
+                    if path == "/approval/request":
+                        STATE.maybe_open_panel()
                     send_json(self, 200, result)
-                    return
-                if path == "/register":
-                    r = STATE.store.register_agent(
-                        data.get("agent_id", ""),
-                        data.get("workspace", ""),
-                        data.get("app", "unknown"),
-                        data.get("session_id"),
-                        data.get("label"),
-                        data.get("role"),
-                        data.get("capabilities"),
-                    )
-                    STATE.mark_dirty()
-                    send_json(self, 200, r)
-                    return
-                if path == "/heartbeat":
-                    r = STATE.store.heartbeat(data.get("agent_id", ""))
-                    send_json(self, 200, r)
-                    return
-                if path == "/send":
-                    r = STATE.store.send_message(
-                        workspace=data.get("workspace", ""),
-                        from_agent=data.get("from_agent", ""),
-                        to_agent=data.get("to_agent"),
-                        kind=data.get("kind", "notify"),
-                        summary=data.get("summary", ""),
-                        body=data.get("body"),
-                        thread_id=data.get("thread_id"),
-                        requires_ack=bool(data.get("requires_ack", False)),
-                        idempotency_key=data.get("idempotency_key"),
-                        hop_count=int(data.get("hop_count", 0)),
-                        priority=int(data.get("priority", 5)),
-                        expires_at=data.get("expires_at"),
-                    )
-                    STATE.mark_dirty()
-                    send_json(self, 200, r)
-                    return
-                if path == "/inbox":
-                    r = STATE.store.inbox(
-                        data.get("agent_id", ""),
-                        wait=float(data.get("wait", 0.0)),
-                        limit=int(data.get("limit", 50)),
-                    )
-                    send_json(self, 200, {"messages": r})
-                    return
-                if path == "/ack":
-                    r = STATE.store.ack(
-                        data.get("agent_id", ""), data.get("message_seqs", [])
-                    )
-                    send_json(self, 200, r)
-                    return
-                if path == "/task/create":
-                    r = STATE.store.create_task(
-                        workspace=data.get("workspace", ""),
-                        title=data.get("title", ""),
-                        created_by=data.get("created_by", ""),
-                        body=data.get("body"),
-                        required_role=data.get("required_role"),
-                        priority=int(data.get("priority", 5)),
-                        risk=data.get("risk", "normal"),
-                        depends_on=data.get("depends_on"),
-                    )
-                    STATE.mark_dirty()
-                    send_json(self, 200, r)
-                    return
-                if path == "/task/claim":
-                    r = STATE.store.claim_task(
-                        data.get("task_id", ""),
-                        data.get("agent_id", ""),
-                        int(data.get("lease_s", 900)),
-                    )
-                    STATE.mark_dirty()
-                    send_json(self, 200, r)
-                    return
-                if path == "/task/update":
-                    r = STATE.store.update_task(
-                        data.get("task_id", ""),
-                        data.get("agent_id", ""),
-                        status=data.get("status"),
-                        note=data.get("note"),
-                        version=data.get("version"),
-                    )
-                    STATE.mark_dirty()
-                    send_json(self, 200, r)
-                    return
-                if path == "/task/complete":
-                    r = STATE.store.complete_task(
-                        data.get("task_id", ""),
-                        data.get("agent_id", ""),
-                        data.get("summary"),
-                    )
-                    STATE.mark_dirty()
-                    send_json(self, 200, r)
-                    return
-                if path == "/lock":
-                    r = STATE.store.acquire_lock(
-                        data.get("workspace", ""),
-                        data.get("resource", ""),
-                        data.get("agent_id", ""),
-                        int(data.get("ttl_s", 900)),
-                        data.get("reason"),
-                    )
-                    STATE.mark_dirty()
-                    send_json(self, 200, r)
-                    return
-                if path == "/unlock":
-                    r = STATE.store.release_lock(
-                        data.get("workspace", ""),
-                        data.get("resource", ""),
-                        data.get("agent_id", ""),
-                        int(data.get("token", 0)),
-                    )
-                    STATE.mark_dirty()
-                    send_json(self, 200, r)
-                    return
-                if path == "/check":
-                    r = STATE.store.check_lock(
-                        data.get("workspace", ""),
-                        data.get("resource", ""),
-                        data.get("agent_id", ""),
-                    )
-                    send_json(self, 200, r)
-                    return
-                if path == "/approval/request":
-                    r = STATE.store.request_approval(
-                        data.get("workspace", ""),
-                        data.get("requested_by", ""),
-                        data.get("action", ""),
-                        data.get("risk", "normal"),
-                        data.get("details"),
-                        int(data.get("ttl_s", 900)),
-                    )
-                    STATE.mark_dirty()
-                    STATE.maybe_open_panel()
-                    send_json(self, 200, r)
-                    return
-                if path == "/tasks":
-                    r = STATE.store.list_tasks(
-                        data.get("workspace", ""), data.get("status")
-                    )
-                    send_json(self, 200, {"tasks": r})
-                    return
-                if path == "/who":
-                    r = STATE.store.list_agents(data.get("workspace", ""))
-                    send_json(self, 200, {"agents": r})
-                    return
-                if path == "/events":
-                    r = STATE.store.events_since(
-                        data.get("workspace", ""),
-                        int(data.get("since", 0)),
-                        int(data.get("limit", 100)),
-                    )
-                    send_json(self, 200, {"events": r})
                     return
             except Exception as e:  # noqa: BLE001
                 from core import CoordError as CE
@@ -742,22 +768,12 @@ def main() -> int:
             return 1
 
     if args.stop:
-        rt = read_runtime()
-        if rt:
-            pid = rt.get("pid")
-            try:
-                if os.name == "nt":
-                    subprocess.run(
-                        ["taskkill", "/PID", str(pid), "/F"], capture_output=True
-                    )
-                else:
-                    os.kill(pid, 15)
-            except Exception as e:  # noqa: BLE001
-                log(f"suppressed: {e}")
-            try:
-                RUNTIME_FILE.unlink(missing_ok=True)
-            except Exception as e:  # noqa: BLE001
-                log(f"suppressed: {e}")
+        try:
+            stop_daemon()
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+            log(f"stop failed: {error}")
+            print(str(error), file=sys.stderr)
+            return 1
         return 0
 
     if args.db:
@@ -772,8 +788,11 @@ def main() -> int:
         # maybe already running
         rt = read_runtime()
         if rt and rt.get("port") == STATE.port:
-            log("daemon already running on port; exiting")
-            return 0
+            try:
+                if compatible_runtime():
+                    return 0
+            except (RuntimeError, ValueError, OSError) as error:
+                log(f"existing runtime could not be verified: {error}")
         log(f"bind failed: {e}")
         return 1
 

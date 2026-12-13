@@ -9,12 +9,13 @@ import type { Plugin, PluginModule } from "@opencode-ai/plugin"
 
 export const RtkOpenCodePlugin: Plugin = async ({ $ }) => {
   try {
-    await $`which rtk`.quiet()
+    await $`rtk --version`.quiet()
   } catch {
     console.warn("[rtk] rtk binary not found in PATH — plugin disabled")
     return {}
   }
 
+  let warned = false
   return {
     "tool.execute.before": async (input, output) => {
       const tool = String(input?.tool ?? "").toLowerCase()
@@ -27,12 +28,18 @@ export const RtkOpenCodePlugin: Plugin = async ({ $ }) => {
 
       try {
         const result = await $`rtk rewrite ${command}`.quiet().nothrow()
+        if (result.exitCode !== 0) {
+          if (!warned) console.warn(`[rtk] Rewrite exited with code ${result.exitCode}`)
+          warned = true
+          return
+        }
         const rewritten = String(result.stdout).trim()
         if (rewritten && rewritten !== command) {
           ;(args as Record<string, unknown>).command = rewritten
         }
-      } catch {
-        // rtk rewrite failed — pass through unchanged
+      } catch (error) {
+        if (!warned) console.warn("[rtk] Could not run command rewriting:", error instanceof Error ? error.name : "unknown error")
+        warned = true
       }
     },
   }

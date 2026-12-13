@@ -1,4 +1,7 @@
 import type { Plugin, PluginModule } from "@opencode-ai/plugin";
+import type { Plugin as ServerPlugin } from "@opencode/plugin";
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 
@@ -11,7 +14,6 @@ import * as path from "node:path";
 //      user-сообщения или push синтетической части);
 //   2. "experimental.chat.system.transform" — только always-тезисы;
 //   3. "chat.message" — fallback для хостов без transform-хуков.
-// Сбои глушатся, ответ не ломается никогда.
 const MARKER = "[User preferences (auto)]";
 const ALWAYS_MARKER = "[prefs-always]";
 
@@ -43,179 +45,112 @@ const KEYWORDS: Record<string, string[]> = {
 type Pref = { tag: string; text: string };
 
 function prefsDbPath(): string {
-  const override = process.env.PREFS_DB_PATH;
+  const override = process.env.PREFS_DB_PATH || process.env.AGENTDB_PATH || process.env.OPENCODE_AGENTDB_PATH;
   if (override) return override;
-  return path.join(os.homedir(), ".opencode-mcp", "pathfinder-app", ".agentdb", "pathfinder.db");
+  const legacy = path.join(os.homedir(), ".opencode-mcp", "pathfinder-app", ".agentdb", "pathfinder.db");
+  return existsSync(legacy) ? legacy : path.join(os.homedir(), ".agent-templates", "agentdb", "memory.db");
 }
 
-function opencodeDbPath(): string {
-  const override = process.env.OPENCODE_DB_PATH;
-  if (override) return override;
-  return path.join(os.homedir(), ".local", "share", "opencode", "opencode.db");
+type Statement = {
+  all(...values: (string | number)[]): Record<string, unknown>[];
+  get(...values: (string | number)[]): Record<string, unknown> | null | undefined;
+  run(...values: (string | number)[]): unknown;
+};
+type Database = { statement(sql: string): Statement; close(): void };
+const reported = new Set<string>();
+const loadBuiltin = createRequire(import.meta.url);
+
+function warnOnce(operation: string, error?: unknown): void {
+  if (reported.has(operation)) return;
+  reported.add(operation);
+  console.warn(`[prefs-injector] ${operation}`, error instanceof Error ? error.name : "");
 }
 
-function openDb(file: string, readOnly: boolean): any | null {
+function openDb(file: string, readOnly: boolean): Database {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
-    return new DatabaseSync(file, readOnly ? { readOnly: true } : {});
-  } catch {
-    // ignore, пробуем bun:sqlite
+    const { DatabaseSync } = loadBuiltin("node:sqlite") as typeof import("node:sqlite");
+    const db = new DatabaseSync(file, { readOnly });
+    return { statement: (sql) => db.prepare(sql), close: () => db.close() };
+  } catch (nodeError) {
+    try {
+      const { Database } = loadBuiltin("bun:sqlite") as {
+        Database: new (file: string, options: { readonly: boolean }) => { query(sql: string): Statement; close(): void };
+      };
+      const db = new Database(file, { readonly: readOnly });
+      return { statement: (sql) => db.query(sql), close: () => db.close() };
+    } catch (bunError) {
+      throw new AggregateError([nodeError, bunError], "Could not open the preferences database");
+    }
   }
+}
+
+function withDb<T>(operation: string, readOnly: boolean, read: (db: Database) => T): T | undefined {
+  const file = prefsDbPath();
+  if (!existsSync(file)) return;
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { Database } = require("bun:sqlite") as {
-      Database: new (f: string, o?: { readonly?: boolean }) => any;
-    };
-    return new Database(file, readOnly ? { readonly: true } : {});
-  } catch {
-    return null;
+    const db = openDb(file, readOnly);
+    try {
+      return read(db);
+    } finally {
+      db.close();
+    }
+  } catch (error) {
+    warnOnce(operation, error);
   }
+}
+
+function decodeDocument(content: unknown): Record<string, unknown> | undefined {
+  if (typeof content !== "string") return;
+  try {
+    const value: unknown = JSON.parse(content);
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      return value as Record<string, unknown>;
+    }
+  } catch {
+    warnOnce("Invalid JSON in the preferences database");
+  }
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.length > 0) : [];
 }
 
 function loadPrefs(): Pref[] {
-  const db = openDb(prefsDbPath(), true);
-  if (!db) return [];
-  try {
-    const rows = db.prepare
-      ? db.prepare("SELECT content, metadata FROM documents WHERE domain = 'preferences'").all()
-      : db.query("SELECT content, metadata FROM documents WHERE domain = 'preferences'").all();
-    const out: Pref[] = [];
-    for (const r of rows as Array<{ content: string; metadata: string | null }>) {
-      try {
-        const meta = r.metadata ? (JSON.parse(r.metadata) as { tags?: string[] }) : {};
-        const tags = Array.isArray(meta.tags) ? meta.tags : [];
-        for (const tag of tags) {
-          const text = (r.content || "").trim();
-          if (tag && text) out.push({ tag, text });
-        }
-      } catch {
-        // битая запись пропускается
-      }
+  return withDb("Could not read preferences", true, (db) => {
+    const rows = db.statement("SELECT content, metadata FROM documents WHERE domain = 'preferences'").all();
+    const prefs: Pref[] = [];
+    for (const row of rows) {
+      const text = typeof row.content === "string" ? row.content.trim() : "";
+      if (!text) continue;
+      for (const tag of stringList(decodeDocument(row.metadata)?.tags)) prefs.push({ tag, text });
     }
-    return out;
-  } catch {
-    return [];
-  } finally {
-    try {
-      db.close();
-    } catch {
-      // ignore
-    }
-  }
+    return prefs;
+  }) ?? [];
 }
 
 type Journal = { active: string[]; turn: number; updatedAt: number };
 
-function readJournal(sessionID: string): Journal | null {
-  const db = openDb(prefsDbPath(), true);
-  if (!db) return null;
-  try {
-    const row = (
-      db.prepare
-        ? db.prepare("SELECT content FROM documents WHERE id = ?").get(`prefs-log:${sessionID}`)
-        : db.query("SELECT content FROM documents WHERE id = ?").get(`prefs-log:${sessionID}`)
-    ) as { content: string } | null | undefined;
-    if (!row) return null;
-    return JSON.parse(row.content) as Journal;
-  } catch {
-    return null;
-  } finally {
-    try {
-      db.close();
-    } catch {
-      // ignore
-    }
-  }
+function readJournal(sessionID: string) {
+  return withDb("Could not read the preference journal", true, (db) => {
+    const row = db.statement("SELECT content FROM documents WHERE id = ? AND domain = 'prefs-sessions'").get(`prefs-log:${sessionID}`);
+    return decodeDocument(row?.content);
+  });
 }
 
-function writeJournal(sessionID: string, j: Journal): void {
-  const db = openDb(prefsDbPath(), false);
-  if (!db) return;
-  try {
-    const content = JSON.stringify(j);
-    if (db.prepare) {
-      db.prepare(
-        "INSERT INTO documents(id, domain, content, metadata) VALUES(?, 'prefs-sessions', ?, '{}') " +
-          "ON CONFLICT(id) DO UPDATE SET content = excluded.content",
-      ).run(`prefs-log:${sessionID}`, content);
-    } else {
-      db.query(
-        "INSERT INTO documents(id, domain, content, metadata) VALUES(?1, 'prefs-sessions', ?2, '{}') " +
-          "ON CONFLICT(id) DO UPDATE SET content = excluded.content",
-      ).run(`prefs-log:${sessionID}`, content);
-    }
-    // Ленивая чистка журналов старше TTL (только при записи, редко).
-    try {
-      const sel = db.prepare
-        ? db.prepare("SELECT id, content FROM documents WHERE domain = 'prefs-sessions'").all()
-        : db.query("SELECT id, content FROM documents WHERE domain = 'prefs-sessions'").all();
-      const now = Date.now();
-      for (const r of sel as Array<{ id: string; content: string }>) {
-        try {
-          const j = JSON.parse(r.content) as Journal;
-          if (now - (j.updatedAt || 0) > JOURNAL_TTL_MS && r.id !== `prefs-log:${sessionID}`) {
-            if (db.prepare) db.prepare("DELETE FROM documents WHERE id = ?").run(r.id);
-            else db.query("DELETE FROM documents WHERE id = ?1").run(r.id);
-          }
-        } catch {
-          // битый журнал удаляем безжалостно
-          try {
-            if (db.prepare) db.prepare("DELETE FROM documents WHERE id = ?").run(r.id);
-            else db.query("DELETE FROM documents WHERE id = ?1").run(r.id);
-          } catch {
-            // ignore
-          }
-        }
-      }
-    } catch {
-      // чистка не удалась — не критично
-    }
-  } catch {
-    // сбой записи журнала не должен ломать ответ
-  } finally {
-    try {
-      db.close();
-    } catch {
-      // ignore
-    }
-  }
-}
-
-// Бэкфилл: последние K user-сообщений сессии из opencode.db (read-only).
-function backfillText(sessionID: string, k = 20): string {
-  const db = openDb(opencodeDbPath(), true);
-  if (!db) return "";
-  try {
-    const sql =
-      "SELECT data FROM message WHERE session_id = ? AND json_extract(data, '$.role') = 'user' " +
-      "ORDER BY time_created DESC LIMIT ?";
-    const rows = (
-      db.prepare ? db.prepare(sql).all(sessionID, k) : db.query(sql).all(sessionID, k)
-    ) as Array<{ data: string }>;
-    const texts: string[] = [];
-    for (const r of rows) {
-      try {
-        const d = JSON.parse(r.data) as { content?: Array<{ type?: string; text?: string }> };
-        const t = (d.content || [])
-          .filter((p) => p.type === "text" && p.text)
-          .map((p) => p.text as string)
-          .join("\n");
-        if (t) texts.push(t);
-      } catch {
-        // ignore
-      }
-    }
-    return texts.join("\n");
-  } catch {
-    return "";
-  } finally {
-    try {
-      db.close();
-    } catch {
-      // ignore
-    }
-  }
+function writeJournal(sessionID: string, journal: Journal): boolean {
+  const id = `prefs-log:${sessionID}`;
+  const written = withDb("Could not save the preference journal", false, (db) => {
+    db.statement(`INSERT INTO documents(id, domain, content, metadata) VALUES(?, 'prefs-sessions', ?, '{}')
+      ON CONFLICT(id) DO UPDATE SET content = excluded.content WHERE domain = 'prefs-sessions'`).run(id, JSON.stringify(journal));
+    return true;
+  });
+  if (!written) return false;
+  withDb("Could not prune the preference journal", false, (db) => {
+    db.statement(`DELETE FROM documents WHERE domain = 'prefs-sessions' AND id LIKE 'prefs-log:%' AND id <> ?
+      AND CASE WHEN json_valid(content) THEN COALESCE(json_extract(content, '$.updatedAt'), 0) < ? ELSE 1 END`)
+      .run(id, journal.updatedAt - JOURNAL_TTL_MS);
+  });
+  return true;
 }
 
 function scoreTags(text: string): Map<string, number> {
@@ -263,29 +198,68 @@ function groupByTag(prefs: Pref[]): Map<string, string[]> {
   return byTag;
 }
 
-export const PrefsInjectorPlugin: Plugin = async () => {
+// Сборка инжекта с бюджетами: always первые, затем свежие.
+function renderLines(
+  active: Set<string>,
+  byTag: Map<string, string[]>,
+  st: SessionState | null,
+): string[] {
+  const order = [...active].sort((a, b) => {
+    if (a === "always") return -1;
+    if (b === "always") return 1;
+    return (st?.sticky.get(b) ?? -1) - (st?.sticky.get(a) ?? -1);
+  });
+  const lines: string[] = [];
+  let total = 0;
+  let dropped = 0;
+  for (const tag of order) {
+    const theses = (byTag.get(tag) || []).filter((t) => t.length <= THESIS_MAX);
+    dropped += (byTag.get(tag) || []).length - theses.length;
+    let joined = theses.join(" ");
+    if (joined.length > SCENARIO_MAX) {
+      joined = joined.slice(0, SCENARIO_MAX - 1).trimEnd() + "…";
+    }
+    if (!joined) continue;
+    const line = `- [${tag}] ${joined}`;
+    if (total + line.length > INJECT_MAX) {
+      dropped += 1;
+      continue;
+    }
+    total += line.length;
+    lines.push(line);
+  }
+  if (lines.length === 0) return lines;
+  if (dropped > 0) lines.push(`…(+${dropped} скрыто бюджетом)`);
+  return lines;
+}
+
+export const PrefsInjectorPlugin: Plugin = async ({ client }) => {
   const memory = new Map<string, SessionState>();
 
   // Восстановление состояния: память -> журнал решений -> история.
-  function getState(sessionID: string, historyText: string): SessionState | null {
+  async function getState(sessionID: string, historyText: () => string | Promise<string>): Promise<SessionState | null> {
     if (!sessionID) return null;
     let st = memory.get(sessionID);
     if (!st) {
       st = { turn: 0, sticky: new Map(), lastActive: [] };
       const j = readJournal(sessionID);
-      if (j && Array.isArray(j.active) && j.active.length > 0) {
-        st.turn = j.turn || 0;
-        for (const t of j.active) st.sticky.set(t, st.turn);
-      } else if (historyText) {
-        for (const t of scoreTags(historyText).keys()) st.sticky.set(t, 0);
+      const active = typeof j?.updatedAt === "number" && Date.now() - j.updatedAt <= JOURNAL_TTL_MS
+        ? stringList(j.active) : [];
+      if (active.length > 0) {
+        st.turn = typeof j?.turn === "number" ? j.turn : 0;
+        for (const t of active) st.sticky.set(t, st.turn);
+      } else {
+        for (const t of scoreTags(await historyText()).keys()) st.sticky.set(t, 0);
       }
+      const established = memory.get(sessionID);
+      if (established) return established;
       memory.set(sessionID, st);
     }
     return st;
   }
 
   function decay(st: SessionState): void {
-    for (const [t, seen] of [...st.sticky]) {
+    for (const [t, seen] of st.sticky) {
       if (st.turn - seen > STICKY_TURNS) st.sticky.delete(t);
     }
   }
@@ -299,7 +273,7 @@ export const PrefsInjectorPlugin: Plugin = async () => {
     st: SessionState | null,
     includeAlways: boolean,
   ): Set<string> {
-    const active = new Set<string>([...matched.keys(), ...(st ? [...st.sticky.keys()] : [])]);
+    const active = new Set([...matched.keys(), ...(st?.sticky.keys() ?? [])].filter((tag) => byTag.has(tag)));
     if (includeAlways && byTag.has("always")) active.add("always");
     if (active.size === 0 || (includeAlways && active.size === 1 && active.has("always"))) {
       if (byTag.has("default")) active.add("default");
@@ -307,47 +281,12 @@ export const PrefsInjectorPlugin: Plugin = async () => {
     return active;
   }
 
-  // Сборка инжекта с бюджетами: always первые, затем свежие.
-  function renderLines(
-    active: Set<string>,
-    byTag: Map<string, string[]>,
-    st: SessionState | null,
-  ): string[] {
-    const order = [...active].sort((a, b) => {
-      if (a === "always") return -1;
-      if (b === "always") return 1;
-      return (st?.sticky.get(b) ?? -1) - (st?.sticky.get(a) ?? -1);
-    });
-    const lines: string[] = [];
-    let total = 0;
-    let dropped = 0;
-    for (const tag of order) {
-      const theses = (byTag.get(tag) || []).filter((t) => t.length <= THESIS_MAX);
-      dropped += (byTag.get(tag) || []).length - theses.length;
-      let joined = theses.join(" ");
-      if (joined.length > SCENARIO_MAX) {
-        joined = joined.slice(0, SCENARIO_MAX - 1).trimEnd() + "…";
-      }
-      if (!joined) continue;
-      const line = `- [${tag}] ${joined}`;
-      if (total + line.length > INJECT_MAX) {
-        dropped += 1;
-        continue;
-      }
-      total += line.length;
-      lines.push(line);
-    }
-    if (lines.length === 0) return lines;
-    if (dropped > 0) lines.push(`…(+${dropped} скрыто бюджетом)`);
-    return lines;
-  }
-
   // Журнал: пишем только при изменении активного набора.
   function touchJournal(sessionID: string, st: SessionState, active: Set<string>): void {
     const snapshot = [...active].sort();
-    if (JSON.stringify(snapshot) !== JSON.stringify(st.lastActive)) {
+    if (JSON.stringify(snapshot) !== JSON.stringify(st.lastActive) &&
+        writeJournal(sessionID, { active: snapshot, turn: st.turn, updatedAt: Date.now() })) {
       st.lastActive = snapshot;
-      writeJournal(sessionID, { active: snapshot, turn: st.turn, updatedAt: Date.now() });
     }
   }
 
@@ -355,10 +294,10 @@ export const PrefsInjectorPlugin: Plugin = async () => {
     // Основной слот (метод DCP): мутация output.messages in place.
     // Срабатывает каждый ход; историю для липкости берем прямо из
     // messages, журнал — только при пустой памяти.
-    "experimental.chat.messages.transform": async (input: any, output: any) => {
+    "experimental.chat.messages.transform": async (_, output) => {
       try {
         if (process.env.USER_PREFS === "off") return;
-        const messages = (output && output.messages ? output.messages : []) as AnyMessage[];
+        const messages = output.messages;
         if (messages.length === 0) return;
         let idx = messages.length - 1;
         while (idx >= 0 && messages[idx].info?.role !== "user") idx -= 1;
@@ -367,8 +306,7 @@ export const PrefsInjectorPlugin: Plugin = async () => {
         const current = messageText(um);
         if (!current || current.includes(MARKER)) return;
         const messageID = um.info?.id || "";
-        const sessionID =
-          (input && input.sessionID ? String(input.sessionID) : "") || um.info?.sessionID || "";
+        const sessionID = um.info.sessionID;
         const history = messages
           .slice(Math.max(0, idx - 10), idx)
           .filter((m) => m.info?.role === "user")
@@ -380,7 +318,7 @@ export const PrefsInjectorPlugin: Plugin = async () => {
         const byTag = groupByTag(prefs);
 
         const matched = scoreTags(current);
-        const st = getState(sessionID, history);
+        const st = await getState(sessionID, () => history);
         if (st) {
           st.turn += 1;
           for (const t of matched.keys()) st.sticky.set(t, st.turn);
@@ -399,7 +337,7 @@ export const PrefsInjectorPlugin: Plugin = async () => {
         const block = `\n\n${MARKER}\n${lines.join("\n")}`;
 
         const parts = um.parts || (um.parts = []);
-        const target = parts.filter((p) => p.type === "text" && typeof p.text === "string").pop();
+        const target = parts.filter((p) => p.type === "text").pop();
         if (target && target.text) {
           target.text += block;
         } else {
@@ -420,7 +358,7 @@ export const PrefsInjectorPlugin: Plugin = async () => {
 
     // Always-тезисы — в system prompt (слот DCP). messages.transform
     // их намеренно не дублирует (pickActive с includeAlways=false).
-    "experimental.chat.system.transform": async (_input: any, output: any) => {
+    "experimental.chat.system.transform": async (_, output) => {
       try {
         if (process.env.USER_PREFS === "off") return;
         const sys = output && output.system ? output.system : null;
@@ -456,7 +394,11 @@ export const PrefsInjectorPlugin: Plugin = async () => {
           .join("\n");
         if (target.text.includes(MARKER)) return;
 
-        const st = getState(input.sessionID, backfillText(input.sessionID));
+        const st = await getState(input.sessionID, async () => {
+          const result = await client.session.messages({ path: { id: input.sessionID }, query: { limit: 20 } });
+          if (result.error) warnOnce("Could not recover preference tags from session history", result.error);
+          return (result.data ?? []).filter(({ info }) => info.role === "user").map(messageText).join("\n");
+        });
         if (st) {
           st.turn += 1;
           for (const t of scoreTags(incoming).keys()) st.sticky.set(t, st.turn);
@@ -480,9 +422,33 @@ export const PrefsInjectorPlugin: Plugin = async () => {
   };
 };
 
-const PrefsInjectorModule = {
+const v2Preferences: Parameters<typeof ServerPlugin.define>[0] = {
   id: "prefs-injector",
-  server: PrefsInjectorPlugin,
-} satisfies PluginModule;
+  async setup(ctx) {
+    await ctx.session.hook("context", (event) => {
+      if (process.env.USER_PREFS === "off") return;
+      try {
+        if (event.system.some((part) => part.type === "text" && part.text.startsWith(MARKER))) return;
+        const byTag = groupByTag(loadPrefs());
+        if (byTag.size === 0) return;
+        const turns = event.messages.filter((message) => message.role === "user").slice(-(STICKY_TURNS + 1));
+        const state: SessionState = { turn: turns.length, sticky: new Map(), lastActive: [] };
+        for (const [index, turn] of turns.entries()) {
+          const text = turn.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+          for (const tag of scoreTags(text).keys()) {
+            if (byTag.has(tag)) state.sticky.set(tag, index);
+          }
+        }
+        const active = new Set(state.sticky.keys());
+        if (active.size === 0 && byTag.has("default")) active.add("default");
+        if (byTag.has("always")) active.add("always");
+        const lines = renderLines(active, byTag, state);
+        if (lines.length > 0) event.system.push({ type: "text", text: `${MARKER}\n${lines.join("\n")}` });
+      } catch (error) {
+        console.error("[prefs-injector] context failed:", error);
+      }
+    });
+  },
+};
 
-export default PrefsInjectorModule;
+export default { ...v2Preferences, server: PrefsInjectorPlugin } satisfies PluginModule;

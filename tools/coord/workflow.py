@@ -408,67 +408,65 @@ class Workflow:
             return self.task(db, task_id)
 
     def handle(self, operation: str, data: dict) -> dict:
-        if operation == "workspace-create":
-            return self.workspaces.create(data)
-        if operation == "workspace-list":
-            return self.workspaces.list(data)
-        if operation == "workspace-candidates":
-            return self.workspaces.recovery_candidates(data)
-        if operation == "workspace-recover":
-            return self.workspaces.recover(data)
-        if operation == "workspace-remove":
-            return self.workspaces.remove(data)
-        if operation == "create":
-            return self.create(data)
-        if operation == "dispatch":
-            return self.dispatch(data["origin"])
-        if operation == "bind":
-            return self.bound(data["id"], data["session"])
-        if operation == "failed":
-            return self.failed(data["id"], data["message"])
-        if operation == "started":
-            return self.started(data["id"], data["revision"])
-        if operation == "session-ended":
-            return self.session_ended(data["session"], deleted=data["deleted"])
-        if operation == "stopped":
-            return self.stopped(data)
-        if operation == "report":
-            return self.report(data)
-        if operation == "decide":
-            return self.decide(data)
-        if operation == "cleanup":
-            return self.cleanup(data["id"], data["session"])
+        handlers = {
+            "workspace-create": self.workspaces.create,
+            "workspace-list": self.workspaces.list,
+            "workspace-candidates": self.workspaces.recovery_candidates,
+            "workspace-recover": self.workspaces.recover,
+            "workspace-remove": self.workspaces.remove,
+            "create": self.create,
+            "stopped": self.stopped,
+            "report": self.report,
+            "decide": self.decide,
+        }
+        handler = handlers.get(operation)
+        if handler:
+            return handler(data)
+        match operation:
+            case "dispatch":
+                return self.dispatch(data["origin"])
+            case "bind":
+                return self.bound(data["id"], data["session"])
+            case "failed":
+                return self.failed(data["id"], data["message"])
+            case "started":
+                return self.started(data["id"], data["revision"])
+            case "session-ended":
+                return self.session_ended(data["session"], deleted=data["deleted"])
+            case "cleanup":
+                return self.cleanup(data["id"], data["session"])
         with self.transaction() as db:
-            if operation == "active":
-                rows = db.execute(
-                    """SELECT * FROM coord_workflow_tasks WHERE coordinator_directory = ?
-                                  AND session_id IS NOT NULL AND status IN ('start','running','stopping','failed','reported')""",
-                    (canonical(data["origin"]),),
-                )
-                return {"tasks": [dict(row) for row in rows]}
-            if operation == "list":
-                rows = db.execute(
-                    "SELECT * FROM coord_workflow_tasks WHERE coordinator = ? OR requester = ? OR session_id = ? ORDER BY created_at",
-                    (data["session"],) * 3,
-                )
-                return {"tasks": [dict(row) for row in rows]}
-            if operation == "notifications":
-                notices = db.execute(
-                    """SELECT m.* FROM coord_workflow_messages m JOIN coord_workflow_tasks t ON t.id = m.task_id
-                       WHERE t.coordinator_directory = ? AND m.delivered = 0 AND m.retry_after <= ? ORDER BY m.rowid LIMIT 20""",
-                    (canonical(data["origin"]), now_ts()),
-                )
-                return {"notifications": [dict(row) for row in notices]}
-            if operation == "ack":
-                db.execute(
-                    "UPDATE coord_workflow_messages SET delivered = 1 WHERE id = ?",
-                    (data["id"],),
-                )
-                return {"ok": True}
-            if operation == "defer":
-                db.execute(
-                    "UPDATE coord_workflow_messages SET retry_after = ? WHERE id = ?",
-                    (now_ts() + 30, data["id"]),
-                )
-                return {"ok": True}
+            match operation:
+                case "active":
+                    rows = db.execute(
+                        """SELECT * FROM coord_workflow_tasks WHERE coordinator_directory = ?
+                                      AND session_id IS NOT NULL AND status IN ('start','running','stopping','failed','reported')""",
+                        (canonical(data["origin"]),),
+                    )
+                    return {"tasks": [dict(row) for row in rows]}
+                case "list":
+                    rows = db.execute(
+                        "SELECT * FROM coord_workflow_tasks WHERE coordinator = ? OR requester = ? OR session_id = ? ORDER BY created_at",
+                        (data["session"],) * 3,
+                    )
+                    return {"tasks": [dict(row) for row in rows]}
+                case "notifications":
+                    notices = db.execute(
+                        """SELECT m.* FROM coord_workflow_messages m JOIN coord_workflow_tasks t ON t.id = m.task_id
+                           WHERE t.coordinator_directory = ? AND m.delivered = 0 AND m.retry_after <= ? ORDER BY m.rowid LIMIT 20""",
+                        (canonical(data["origin"]), now_ts()),
+                    )
+                    return {"notifications": [dict(row) for row in notices]}
+                case "ack":
+                    db.execute(
+                        "UPDATE coord_workflow_messages SET delivered = 1 WHERE id = ?",
+                        (data["id"],),
+                    )
+                    return {"ok": True}
+                case "defer":
+                    db.execute(
+                        "UPDATE coord_workflow_messages SET retry_after = ? WHERE id = ?",
+                        (now_ts() + 30, data["id"]),
+                    )
+                    return {"ok": True}
         raise NotFound("Unknown workflow operation")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -14,7 +14,11 @@ from core import resolve_db_path, ensure_schema, backup_db, connect
 
 
 def public_runtime(runtime: dict) -> dict:
-    return {key: runtime[key] for key in ("pid", "port", "db", "started_at", "workflow_protocol") if key in runtime}
+    return {
+        key: runtime[key]
+        for key in ("pid", "port", "db", "started_at", "workflow_protocol")
+        if key in runtime
+    }
 
 
 def cmd_doctor() -> int:
@@ -71,27 +75,12 @@ def cmd_start() -> int:
 
 
 def cmd_stop() -> int:
-    import subprocess
-
-    rt = coordd.read_runtime()
-    if not rt:
-        print("not running")
-        return 0
-    pid = rt.get("pid")
     try:
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
-        else:
-            os.kill(pid, 15)
-    except Exception as e:
-        print("stop error:", e)
-        coordd.log(f"stop failed: {e}")
-    try:
-        coordd.RUNTIME_FILE.unlink(missing_ok=True)
-    except Exception as e:  # noqa: BLE001
-        print("runtime cleanup error:", e)
-        coordd.log(f"runtime cleanup failed: {e}")
-    print("stopped")
+        running = coordd.stop_daemon()
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    print("stopped" if running else "not running")
     return 0
 
 
@@ -117,26 +106,18 @@ def cmd_init() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(prog="coord")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("doctor")
-    sub.add_parser("start")
-    sub.add_parser("stop")
-    sub.add_parser("status")
-    sub.add_parser("backup")
-    sub.add_parser("init")
+    commands = {
+        "doctor": cmd_doctor,
+        "start": cmd_start,
+        "stop": cmd_stop,
+        "status": cmd_status,
+        "backup": cmd_backup,
+        "init": cmd_init,
+    }
+    for name in commands:
+        sub.add_parser(name)
     args = parser.parse_args()
-    if args.cmd == "doctor":
-        return cmd_doctor()
-    if args.cmd == "start":
-        return cmd_start()
-    if args.cmd == "stop":
-        return cmd_stop()
-    if args.cmd == "status":
-        return cmd_status()
-    if args.cmd == "backup":
-        return cmd_backup()
-    if args.cmd == "init":
-        return cmd_init()
-    return 1
+    return commands[args.cmd]()
 
 
 if __name__ == "__main__":
