@@ -128,7 +128,10 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         await request("bind", { id: task.id, session: session.id, revision: task.revision });
         return;
       }
-      const brief = JSON.parse(task.brief) as { description: string; context: string; rules: string; acceptance: string };
+      const brief = JSON.parse(task.brief) as {
+        description: string; context: string; rules: string; acceptance: string;
+        work_areas?: string[]; contracts?: { name: string; role: "producer" | "consumer"; version: string; path: string }[];
+      };
       await ctx.session.prompt({
         sessionID: task.session_id,
         id: openCodeID("msg", task.revision === 1 ? task.id : `${task.id}:${task.revision}`),
@@ -141,6 +144,10 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           `Контекст:\n${brief.context}`,
           `Ограничения:\n${brief.rules}`,
           `Критерии приёмки:\n${brief.acceptance}`,
+          ...(brief.work_areas?.length ? [`Заявленные области изменений:\n${brief.work_areas.join("\n")}`] : []),
+          ...(brief.contracts?.length ? [`Заявленные контракты:\n${brief.contracts.map(
+            ({ name, role, version, path }) => `${name} · ${role} · ${version} · ${path}`,
+          ).join("\n")}`] : []),
           "Для переписки используй coord_send, coord_recipients и coord_inbox.",
           ...(task.revision_text ? [`Запрошенная доработка:\n${task.revision_text}`] : []),
           ...(task.checkpoint ? [
@@ -306,9 +313,31 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           context: string, rules: string, acceptance: string, directory: string, workspace_id: string,
           worktree: { type: "boolean" }, base: string,
           depends_on: { type: "array", items: { type: "string", minLength: 1 }, uniqueItems: true,
-            description: "ID существующих задач того же координатора в том же Git-репозитории." } },
+            description: "ID существующих задач того же координатора в том же Git-репозитории." },
+          work_areas: { type: "array", items: { type: "string", minLength: 1 }, maxItems: 20, uniqueItems: true,
+            description: "Пути относительно корня репозитория. Завершите путь символом / для включения всей директории." },
+          contracts: { type: "array", maxItems: 20, items: input({
+            name: string, role: { type: "string", enum: ["producer", "consumer"] },
+            version: string, path: string,
+          }, ["name", "role", "version", "path"]),
+            description: "Именованные контракты, которые задача предоставляет или использует. Версии сравниваются на точное равенство." },
+        },
           ["role", "title", "description", "acceptance"]),
         execute: (args, context) => tool("create", args as object, context),
+      });
+      editor.add({
+        name: "conflicts",
+        description: "Проверить возможные пересечения путей и версий заявленных контрактов своих задач в одном Git-репозитории.",
+        options: toolOptions,
+        input: input({ task_ids: {
+          type: "array", minItems: 2, maxItems: 20, uniqueItems: true, items: { type: "string", minLength: 1 },
+        } }, ["task_ids"]),
+        execute: async (args, context) => {
+          if (context.agent !== "coord-coordinator" || (await ctx.session.get({ sessionID: context.sessionID })).parentID) {
+            throw new Error("Проверка конфликтов доступна основной сессии координатора Coord.");
+          }
+          return tool("conflicts", args as object, context);
+        },
       });
       editor.add({
         name: "workspace_create", description: "Создать именованное рабочее пространство Coord для последовательных задач. Укажите каталог репозитория и при необходимости базовую ветку, например refs/heads/main.",

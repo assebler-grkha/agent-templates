@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from conflicts import declarations, inspect_conflicts, task_ids
 from core import Conflict, Forbidden, Invalid, NotFound, Store, iso_now, new_id, now_ts
 from workspaces import WorkspaceManager, active_checkout_tasks, workspace_for_task
 from worktrees import allocation, canonical, checkout, prepare_worktree, remove_worktree
@@ -301,8 +302,11 @@ class Workflow:
             )
             brief = json.dumps(
                 {
-                    field: data.get(field, "")
-                    for field in ("description", "context", "rules", "acceptance")
+                    **{
+                        field: data.get(field, "")
+                        for field in ("description", "context", "rules", "acceptance")
+                    },
+                    **declarations(data),
                 },
                 ensure_ascii=False,
             )
@@ -340,6 +344,30 @@ class Workflow:
                     db, task_id, dependency_ids, parent["id"] if parent else None
                 )
             return self.tasks_with_dependencies(db, task_id=task_id)[0]
+
+    def conflicts(self, data: dict) -> dict:
+        ids = task_ids(data.get("task_ids"))
+        with self.store._conn() as db:
+            actor, coordinator, git_dir, _ = self.message_actor(db, data)
+            if actor is not None:
+                raise Forbidden("Conflict checks are limited to the Coord coordinator")
+            tasks = []
+            for task_id in ids:
+                row = db.execute(
+                    """SELECT t.*, w.directory AS workspace_directory,
+                              w.base_commit AS workspace_base_commit,
+                              w.status AS workspace_status,
+                              w.coordinator AS workspace_coordinator,
+                              w.git_dir AS workspace_git_dir, w.branch AS workspace_branch
+                       FROM coord_workflow_tasks t
+                       LEFT JOIN coord_workspaces w ON w.id = t.workspace_id
+                       WHERE t.id = ? AND t.coordinator = ? AND t.git_dir = ?""",
+                    (task_id, coordinator, git_dir),
+                ).fetchone()
+                if row is None:
+                    raise NotFound("Coord task not found in the coordinator's Git repository")
+                tasks.append(dict(row))
+        return inspect_conflicts(self.worktrees, tasks)
 
     def dispatch(self, origin: str) -> dict:
         with self.transaction() as db:
@@ -947,6 +975,7 @@ class Workflow:
             "workspace-recover": self.workspaces.recover,
             "workspace-remove": self.workspaces.remove,
             "create": self.create,
+            "conflicts": self.conflicts,
             "checkpoint": self.checkpoint,
             "stopped": self.stopped,
             "report": self.report,
