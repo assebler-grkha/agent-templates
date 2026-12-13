@@ -348,6 +348,29 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         },
       });
       editor.add({
+        name: "integration",
+        description: "Проверка слияния в отдельном свежем рабочем месте. plan фиксирует task_ids принятых задач с worktree. status показывает очередь. Для merge, pass или fail передай текущие position и head. В details укажи команду и фактический результат проверки.",
+        options: toolOptions,
+        input: input({
+          action: { type: "string", enum: ["plan", "status", "merge", "pass", "fail"] },
+          workspace_id: string, task_ids: { type: "array", items: string },
+          position: { type: "integer", minimum: 0 }, head: string, details: string,
+        }, ["workspace_id", "action"]),
+        execute: async (args, context) => {
+          if (context.agent !== "coord-coordinator") throw new Error("Очередь интеграции ведёт координатор.");
+          const step = args as { workspace_id: string; action: string };
+          if (step.action !== "status") {
+            const { workspaces } = await request<{ workspaces: Workspace[] }>(
+              "workspace-list", { session: context.sessionID, agent: context.agent }, true,
+            );
+            const workspace = workspaces.find((candidate) => candidate.id === step.workspace_id);
+            if (!workspace) throw new Error("Рабочее пространство не найдено.");
+            await checkWorkspaceIdle(workspace.directory);
+          }
+          return tool("integration", step, context);
+        },
+      });
+      editor.add({
         name: "workspace_remove", description: "Удалить рабочее пространство Coord после завершения задач и интеграции ветки. Coord сохранит каталог с локальными файлами или неинтегрированными коммитами.",
         options: toolOptions, input: input({ id: string }, ["id"]),
         execute: async (args, context) => {
