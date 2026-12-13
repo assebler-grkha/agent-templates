@@ -1,0 +1,66 @@
+{
+  "version": "0.1.0",
+  "name": "coord",
+  "hooks": {
+    "hooks": {
+      "Stop": [
+        {
+          "hooks": [
+            {
+              "type": "mcp_tool",
+              "server": "coord",
+              "tool": "coord_turn_ended",
+              "input": {
+                "hook_event_name": "${hook_event_name}",
+                "session_id": "${session_id}",
+                "turn_id": "${turn_id}"
+              }
+            }
+          ]
+        }
+      ],
+      "Interrupt": [
+        {
+          "hooks": [
+            {
+              "type": "mcp_tool",
+              "server": "coord",
+              "tool": "coord_turn_ended",
+              "input": {
+                "hook_event_name": "${hook_event_name}",
+                "session_id": "${session_id}",
+                "turn_id": "${turn_id}"
+              }
+            }
+          ]
+        }
+      ],
+      "SubagentStop": [
+        {
+          "hooks": [
+            {
+              "type": "mcp_tool",
+              "server": "coord",
+              "tool": "coord_turn_ended",
+              "input": {
+                "hook_event_name": "${hook_event_name}",
+                "session_id": "${agent_id}",
+                "turn_id": "${turn_id}"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "description": "Coordination hooks for agent-coord: mark Codex sessions idle at turn end and refresh inbox counts.",
+  "author": {
+    "name": "Agent templates"
+  },
+  "license": "MIT",
+  "keywords": [
+    "coord",
+    "agents",
+    "hooks"
+  ]
+}
