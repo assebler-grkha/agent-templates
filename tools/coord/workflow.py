@@ -1151,7 +1151,17 @@ class Workflow:
             return integration(self.workspaces, data)
         if operation == "schedule":
             with self.transaction() as db:
-                return scheduling.command(db, data)
+                status = scheduling.command(db, data)
+                exhausted = budgets.blocked_scopes(db, canonical(data["origin"])).get(
+                    data["session"]
+                )
+                if exhausted:
+                    status["recommended_executors"] = 0
+                    status["budget_exhausted"] = exhausted
+                    for task in status["waiting"]:
+                        if not task["blocked_by"]:
+                            task["blocked_by"] = "budget"
+                return status
         handlers = {
             "handoff": self.request_handoff,
             "workspace-create": self.workspaces.create,

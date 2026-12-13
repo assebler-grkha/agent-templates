@@ -98,9 +98,11 @@ def next_task(
     return db.execute(
         QUEUE
         + f"""
+        , blocked AS (SELECT value FROM json_each(?))
         SELECT t.* FROM (
             SELECT id, queue_order, 0 AS lane, 0 AS priority, 0 AS bypasses
             FROM candidates WHERE NOT dependency_blocked AND NOT {WAITING}
+              AND (status <> 'start' OR coordinator NOT IN (SELECT value FROM blocked))
             UNION ALL
             SELECT id, queue_order, CASE
                 WHEN status = 'start' AND NOT EXISTS (SELECT 1 FROM enabled) THEN 0
@@ -108,7 +110,7 @@ def next_task(
             END, priority,
             CASE WHEN EXISTS (SELECT 1 FROM enabled) THEN bypasses ELSE 0 END
             FROM ready
-            WHERE coordinator NOT IN (SELECT value FROM json_each(?))
+            WHERE coordinator NOT IN (SELECT value FROM blocked)
         ) ordered JOIN coord_workflow_tasks t ON t.id = ordered.id
         ORDER BY lane,
             CASE WHEN bypasses >= ? THEN 0 ELSE 1 END,

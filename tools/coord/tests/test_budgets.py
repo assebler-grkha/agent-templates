@@ -124,6 +124,39 @@ class BudgetTest(WorkflowFixture):
             self.flow.dispatch(str(self.repo))["task"]["session_id"], "executor"
         )
 
+    def test_queue_rechecks_budget_and_pause_before_revision(self):
+        def schedule(**args):
+            return self.operation(
+                "schedule", session="coordinator", agent="coord-coordinator", **args
+            )
+
+        schedule(action="configure", max_parallel=1)
+        task = self.create("revision")
+        self.start(task, "worker")
+        self.report(task, "worker")
+        schedule(action="pause")
+        self.flow.decide(
+            dict(
+                id=task["id"],
+                revision=1,
+                session="coordinator",
+                action="revise",
+                text="Repeat the check",
+            )
+        )
+        self.assertIsNone(self.flow.dispatch(str(self.repo))["task"])
+        self.budget(limits={"tokens": 0})
+        state = schedule(action="resume")
+        self.assertEqual(state["recommended_executors"], 0)
+        self.assertEqual(state["waiting"][0]["blocked_by"], "budget")
+        self.assertIsNone(self.flow.dispatch(str(self.repo))["task"])
+        self.budget(limits={"tokens": None})
+        self.assertEqual(schedule()["recommended_executors"], 1)
+        resumed = self.flow.dispatch(str(self.repo))["task"]
+        self.assertEqual(resumed["session_id"], "worker")
+        self.assertEqual(resumed["revision_text"], "Repeat the check")
+        self.assertEqual(resumed["revision"], 2)
+
     def test_compare_matches_task_and_base_and_preserves_default_and_override(self):
         left = self.create("inherited", worktree=True)
         model = {"provider_id": "test-provider", "id": "test-model"}

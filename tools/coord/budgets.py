@@ -18,13 +18,18 @@ TOKEN_FIELDS = (
 )
 LIMIT_FIELDS = ("tokens", "cost_usd", "active_ms")
 MAX_COUNTER = 2**53 - 1
-SESSION_USAGE = """SELECT s.*,
+SESSION_METRICS = """SELECT s.*,
                       COALESCE((SELECT SUM(duration_ms) FROM coord_budget_executions e
                                 WHERE e.session_id = s.session_id), 0) AS active_ms,
                       (SELECT COUNT(*) FROM coord_budget_executions e
                        WHERE e.session_id = s.session_id AND finished = 0) AS open_observations
-                   FROM coord_budget_sessions s JOIN coord_workflow_tasks t ON t.id = s.task_id
+                   FROM coord_budget_sessions s"""
+SESSION_USAGE = (
+    SESSION_METRICS
+    + """
+                   JOIN coord_workflow_tasks t ON t.id = s.task_id
                    WHERE t.coordinator_directory = ? AND t.coordinator = ?"""
+)
 MEASUREMENT = {
     "source": "OpenCode 2.5.1 session.get",
     "scope": "Assigned Coord worker sessions, including replaced workers. Excludes the coordinator chat and native OpenCode subagents.",
