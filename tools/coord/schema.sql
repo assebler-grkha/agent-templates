@@ -111,6 +111,25 @@ CREATE TABLE IF NOT EXISTS coord_workflow_tasks (
 CREATE INDEX IF NOT EXISTS coord_workflow_directory ON coord_workflow_tasks(coordinator_directory, status);
 CREATE INDEX IF NOT EXISTS coord_workflow_parent ON coord_workflow_tasks(parent_id);
 
+CREATE TABLE IF NOT EXISTS coord_workflow_acceptance (
+    task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id),
+    checks TEXT NOT NULL,
+    require_independent_review INTEGER NOT NULL,
+    max_acceptance_returns INTEGER NOT NULL,
+    automatic_returns INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS coord_workflow_acceptance_results (
+    task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
+    revision INTEGER NOT NULL,
+    request_key TEXT,
+    report TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    review_task_id TEXT REFERENCES coord_workflow_tasks(id),
+    PRIMARY KEY (task_id, revision),
+    UNIQUE (task_id, request_key)
+);
+
 CREATE TABLE IF NOT EXISTS coord_workflow_dependencies (
     task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
     dependency_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
