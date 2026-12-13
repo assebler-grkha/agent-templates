@@ -398,7 +398,9 @@ class Workflow:
                     (task_id, coordinator, git_dir),
                 ).fetchone()
                 if row is None:
-                    raise NotFound("Coord task not found in the coordinator's Git repository")
+                    raise NotFound(
+                        "Coord task not found in the coordinator's Git repository"
+                    )
                 tasks.append(dict(row))
         return inspect_conflicts(self.worktrees, tasks)
 

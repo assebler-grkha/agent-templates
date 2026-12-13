@@ -318,7 +318,9 @@ class WorkspaceManager:
             if workspace["status"] == "removed":
                 return workspace
             if workspace["status"] == "integrating":
-                raise Conflict("Finish verification of the integration queue before cleanup")
+                raise Conflict(
+                    "Finish verification of the integration queue before cleanup"
+                )
             users = active_checkout_tasks(
                 db, workspace["directory"], workspace["git_dir"], workspace["branch"]
             )
