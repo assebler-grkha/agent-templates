@@ -129,6 +129,31 @@ CREATE TABLE IF NOT EXISTS coord_workflow_messages (
     delivered INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS coord_workflow_direct_messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    request_key TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
+    coordinator TEXT NOT NULL,
+    git_dir TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    from_address TEXT NOT NULL,
+    to_address TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'delivered', 'discarded')),
+    retry_after REAL NOT NULL DEFAULT 0,
+    UNIQUE(sender, request_key)
+);
+
+CREATE INDEX IF NOT EXISTS coord_workflow_direct_scope
+    ON coord_workflow_direct_messages(coordinator, git_dir, seq);
+CREATE INDEX IF NOT EXISTS coord_workflow_direct_pending
+    ON coord_workflow_direct_messages(seq) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS coord_workflow_direct_recipient
+    ON coord_workflow_direct_messages(recipient) WHERE state = 'pending';
+
 CREATE TABLE IF NOT EXISTS coord_messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     message_id TEXT NOT NULL UNIQUE,
