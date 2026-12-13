@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+import acceptance as verification
 from core import Conflict, Forbidden, Invalid, NotFound, Store, iso_now, new_id, now_ts
 from integration_queue import integration
 from workspaces import WorkspaceManager, active_checkout_tasks, workspace_for_task
@@ -60,7 +61,7 @@ class Workflow:
         ).fetchone()
         if row is None:
             raise NotFound("Coord task not found")
-        return dict(row)
+        return verification.attach(db, dict(row))
 
     @staticmethod
     def check_revision(task: dict, revision: int) -> None:
@@ -118,7 +119,7 @@ class Workflow:
                 )
                 task["depends_on"] = []
                 task["blockers"] = []
-                tasks[row["id"]] = task
+                tasks[row["id"]] = verification.attach(db, task)
             task = tasks[row["id"]]
             dependency_id = row["dependency_id"]
             status = row["dependency_status"]
@@ -342,6 +343,7 @@ class Workflow:
                 self.add_dependencies(
                     db, task_id, dependency_ids, parent["id"] if parent else None
                 )
+            verification.register_policy(db, task_id, data)
             return self.tasks_with_dependencies(db, task_id=task_id)[0]
 
     def dispatch(self, origin: str) -> dict:
@@ -359,7 +361,7 @@ class Workflow:
             ).fetchone()
             if not row:
                 return {"task": None}
-            task = dict(row)
+            task = verification.attach(db, dict(row))
             recovery = self.recovery(db, task["id"])
             checkpoint_revision = recovery.get("checkpoint_revision")
             if checkpoint_revision is not None:
@@ -821,6 +823,9 @@ class Workflow:
                 raise Forbidden("Only the assigned primary session can report")
             self.check_revision(task, data["revision"])
             report = data["text"].strip()
+            submission = verification.submit(db, task, data, report)
+            if submission and submission.get("duplicate"):
+                return task
             if task["status"] == "reported" and task["report"] == report:
                 return task
             if task["status"] != "running" or not report:
@@ -831,10 +836,24 @@ class Workflow:
                     raise Conflict(
                         "Finish and accept or cancel delegated tasks before reporting the result"
                     )
-                db.execute(
-                    "UPDATE coord_workflow_tasks SET status = 'reported', report = ? WHERE id = ?",
-                    (report, task["id"]),
+                if submission and submission["return"]:
+                    self.revise(
+                        db,
+                        task,
+                        "Проверки приёмки:\n" + "\n".join(submission["issues"]),
+                    )
+                else:
+                    db.execute(
+                        "UPDATE coord_workflow_tasks SET status = 'reported', report = ? WHERE id = ?",
+                        (report, task["id"]),
+                    )
+            if submission and submission["issues"]:
+                label = (
+                    "Эскалация координатору"
+                    if submission["escalated"]
+                    else "Автоматическая доработка"
                 )
+                report += f"\n{label}: " + "; ".join(submission["issues"])
             self.notify(
                 db,
                 task,
@@ -875,7 +894,17 @@ class Workflow:
                 raise Forbidden("Only the coordinator or requester can decide")
             self.check_revision(task, data["revision"])
             action = data["action"]
+            if action != "accept" and "review_task_id" in data:
+                raise Invalid("review_task_id is only valid for acceptance")
             if action == "accept" and task["status"] == "accepted":
+                submission = task.get("acceptance_submission")
+                if "review_task_id" in data and (
+                    not submission
+                    or data["review_task_id"] != submission.get("review_task_id")
+                ):
+                    raise Conflict(
+                        "This revision was already accepted with a different review"
+                    )
                 return task
             if action == "retry" and task["status"] == "failed":
                 return self.retry(db, task)
@@ -903,6 +932,7 @@ class Workflow:
             if task["status"] != "reported":
                 raise Conflict("Wait for the task report before deciding")
             if action == "accept":
+                verification.verify_decision(db, task, data)
                 db.execute(
                     "UPDATE coord_workflow_tasks SET status = 'accepted' WHERE id = ?",
                     (task["id"],),
@@ -911,30 +941,34 @@ class Workflow:
                 revision_text = data.get("text", "").strip()
                 if not revision_text:
                     raise Invalid("Describe the revision")
-                notice = new_id("notice")
-                db.execute(
-                    """INSERT INTO coord_workflow_recovery (task_id, revision_text, revision_notice)
-                       VALUES (?,?,?) ON CONFLICT (task_id) DO UPDATE SET
-                       revision_text = excluded.revision_text, revision_notice = excluded.revision_notice,
-                       checkpoint_revision = NULL""",
-                    (task["id"], revision_text, notice),
-                )
-                db.execute(
-                    "UPDATE coord_workflow_tasks SET status = 'running', report = NULL, revision = revision + 1 WHERE id = ?",
-                    (task["id"],),
-                )
-                db.execute(
-                    "INSERT INTO coord_workflow_messages (id, task_id, recipient, text) VALUES (?,?,?,?)",
-                    (
-                        notice,
-                        task["id"],
-                        task["session_id"],
-                        f"Доработка {task['id']} · revision {task['revision'] + 1}\n{revision_text}",
-                    ),
-                )
+                self.revise(db, task, revision_text)
             else:
                 raise Invalid("Unknown task decision")
             return self.task(db, task["id"])
+
+    @staticmethod
+    def revise(db, task: dict, revision_text: str) -> None:
+        notice = new_id("notice")
+        db.execute(
+            """INSERT INTO coord_workflow_recovery (task_id, revision_text, revision_notice)
+               VALUES (?,?,?) ON CONFLICT (task_id) DO UPDATE SET
+               revision_text = excluded.revision_text, revision_notice = excluded.revision_notice,
+               checkpoint_revision = NULL""",
+            (task["id"], revision_text, notice),
+        )
+        db.execute(
+            "UPDATE coord_workflow_tasks SET status = 'running', report = NULL, revision = revision + 1 WHERE id = ?",
+            (task["id"],),
+        )
+        db.execute(
+            "INSERT INTO coord_workflow_messages (id, task_id, recipient, text) VALUES (?,?,?,?)",
+            (
+                notice,
+                task["id"],
+                task["session_id"],
+                f"Доработка {task['id']} · revision {task['revision'] + 1}\n{revision_text}",
+            ),
+        )
 
     def cleanup(self, task_id: str, session: str) -> dict:
         with self.transaction() as db:

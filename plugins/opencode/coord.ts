@@ -12,10 +12,12 @@ const python = promisify(execFile);
 
 type ToolContext = { sessionID: string; agent: string; messageID: string; id: string };
 type Checkpoint = { revision: number; progress: string; next_step: string; saved_at: string };
+type AcceptanceCheck = { id: string; description: string; kind: "evidence" | "test" | "aislop" };
 type Task = { id: string; title: string; status: string; directory: string; role: string;
   coordinator: string; requester: string; session_id: string | null; brief: string; managed: number;
   revision: number; session_generation?: number; checkpoint?: Checkpoint | null; revision_text?: string | null;
-  handoff_requested?: number };
+  handoff_requested?: number;
+  acceptance_verification?: { checks: AcceptanceCheck[]; require_independent_review: boolean } };
 type Notice = { id: string; task_id: string; recipient: string; text: string; from_address?: string };
 type Workspace = { id: string; directory: string; status: string };
 type RecoveryCandidate = { id: string; name: string; coordinator: string };
@@ -142,6 +144,13 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           `Контекст:\n${brief.context}`,
           `Ограничения:\n${brief.rules}`,
           `Критерии приёмки:\n${brief.acceptance}`,
+          ...(task.acceptance_verification?.checks.length ? [
+            "Критерии с обязательными проверками:\n" + task.acceptance_verification.checks
+              .map((check) => `- ${check.id} (${check.kind}): ${check.description}`).join("\n"),
+            "В отчёте заполни checks для каждого критерия. В details укажи, что проверил и какой результат получил. Для aislop приложи результат сканирования.",
+          ] : []),
+          ...(task.acceptance_verification?.require_independent_review
+            ? ["Для приёмки координатору потребуется отчёт отдельной задачи coord-reviewer."] : []),
           "Для переписки используй coord_send, coord_recipients и coord_inbox.",
           ...(task.revision_text ? [`Запрошенная доработка:\n${task.revision_text}`] : []),
           ...(task.checkpoint ? [
@@ -336,6 +345,9 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
     const input = (properties: object, required: string[]) => ({
       type: "object" as const, properties, required, additionalProperties: false,
     });
+    const criterionID = { ...string, pattern: "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$" };
+    const verdict = { type: "string", enum: ["pass", "fail"] };
+    const details = { ...string, minLength: 1, maxLength: 4096 };
     const toolOptions = { namespace: "coord", codemode: false };
     await ctx.tool.transform((editor) => {
       editor.namespace({ name: "coord", description: "Делегирование задач основным агентам OpenCode" });
@@ -346,7 +358,14 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           context: string, rules: string, acceptance: string, directory: string, workspace_id: string,
           worktree: { type: "boolean" }, base: string,
           depends_on: { type: "array", items: { type: "string", minLength: 1 }, uniqueItems: true,
-            description: "ID существующих задач того же координатора в том же Git-репозитории." } },
+            description: "ID существующих задач того же координатора в том же Git-репозитории." },
+          acceptance_checks: { type: "array", maxItems: 20, items: input({
+            id: criterionID, description: { ...string, minLength: 1, maxLength: 512 },
+            kind: { type: "string", enum: ["evidence", "test", "aislop"] },
+          }, ["id", "description", "kind"]), description: "Критерии с отдельными результатами проверок." },
+          require_independent_review: { type: "boolean", description: "Для приёмки нужна принятая задача coord-reviewer с отчётом по этой ревизии." },
+          max_acceptance_returns: { type: "integer", minimum: 0, maximum: 3,
+            description: "Лимит автоматических доработок при нехватке доказательств. По умолчанию 1. После лимита вопрос передаётся координатору." } },
           ["role", "title", "description", "acceptance"]),
         execute: (args, context) => tool("create", args as object, context),
       });
@@ -456,13 +475,22 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       editor.add({
         name: "report", description: "Сдать результат или передать блокер либо вопрос по назначенной задаче.",
         options: toolOptions,
-        input: input({ id: string, revision, kind: { type: "string", enum: ["result", "blocked", "question"] }, text: string }, ["id", "revision", "kind", "text"]),
+        input: input({ id: string, revision, kind: { type: "string", enum: ["result", "blocked", "question"] }, text: string,
+          checks: { type: "array", maxItems: 20, items: input({
+            criterion_id: criterionID, status: verdict, details,
+          }, ["criterion_id", "status", "details"]), description: "Фактические результаты проверок исполнителя, включая Aislop, если он предусмотрен." },
+          review: { ...input({ task_id: string, revision, status: verdict, details },
+            ["task_id", "revision", "status", "details"]),
+            description: "Для coord-reviewer. ID и текущая ревизия проверяемой задачи, заключение и доказательства." } },
+        ["id", "revision", "kind", "text"]),
         execute: (args, context) => tool("report", args as object, context),
       });
       editor.add({
         name: "decide", description: "Принять результат, вернуть на доработку, отменить или повторить неудачный запуск.",
         options: toolOptions,
-        input: input({ id: string, revision, action: { type: "string", enum: ["accept", "revise", "cancel", "retry"] }, text: string }, ["id", "revision", "action"]),
+        input: input({ id: string, revision, action: { type: "string", enum: ["accept", "revise", "cancel", "retry"] },
+          text: string, review_task_id: { ...string, description: "ID принятой независимой задачи coord-reviewer при обязательном ревью." } },
+        ["id", "revision", "action"]),
         execute: async (args, context) => {
           const decision = args as { id: string; action: string; revision: number };
           if (decision.action === "accept") {
