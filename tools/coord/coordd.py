@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
+import dashboard
 from core import (
     SCHEMA_VERSION,
     connect,
@@ -391,7 +392,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 )
             return
 
-        if path in ("/app.js", "/activity.js", "/style.css"):
+        if path in ("/app.js", "/activity.js", "/team.js", "/style.css"):
             f = PANEL_DIR / path.lstrip("/")
             if f.exists():
                 ct = (
@@ -411,10 +412,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
 
         if path == "/api/activity":
+            view = qs.get("view", ["tasks"])[0]
+            project = qs.get("project", [None])[0]
+            task = qs.get("task", [None])[0]
             try:
-                activity = Workflow(STATE.store, RUNTIME_DIR / "worktrees").activity(
-                    qs.get("project", [None])[0], qs.get("task", [None])[0]
-                )
+                if view == "tasks":
+                    activity = Workflow(STATE.store, RUNTIME_DIR / "worktrees").activity(
+                        project, task
+                    )
+                    with STATE.store._conn() as db:
+                        activity["projects"] = dashboard.projects(db)
+                elif view in dashboard.VIEWS:
+                    activity = dashboard.activity(STATE.store, view, project, task)
+                else:
+                    send_json(self, 400, {"error": "invalid activity view"})
+                    return
             except (OSError, ValueError):
                 send_json(self, 400, {"error": "invalid project"})
                 return

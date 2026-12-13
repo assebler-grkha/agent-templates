@@ -1,0 +1,243 @@
+"""Read-only views for the private Coord panel."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import TypedDict
+
+from core import Store
+from worktrees import canonical
+
+ROW_LIMIT = 100
+LINK_LIMIT = 20
+VIEWS = frozenset({"team", "graph", "workspaces", "history", "messages", "decisions"})
+
+PROJECTS_SQL = """
+    SELECT coordinator_directory AS project FROM coord_workflow_tasks
+    UNION
+    SELECT coordinator_directory FROM coord_workspaces WHERE coordinator_directory IS NOT NULL
+"""
+
+TASK_ORDER = """
+    CASE WHEN t.status IN ('running', 'stopping') THEN 0
+         WHEN t.status IN ('accepted', 'cancelled') THEN 2
+         ELSE 1 END, t.created_at DESC, t.rowid DESC
+"""
+
+TEAM_SQL = """
+    SELECT t.id, t.id AS task_id, SUBSTR(t.title, 1, 512) AS task_title,
+           t.coordinator_directory AS project, t.role, t.status, t.session_id,
+           t.branch, t.directory, t.revision
+    FROM coord_workflow_tasks t
+    WHERE (:project IS NULL OR t.coordinator_directory = :project)
+"""
+
+GRAPH_SQL = """
+    SELECT t.id, SUBSTR(t.title, 1, 512) AS title, t.coordinator_directory AS project,
+           t.role, t.status, p.id AS parent_id
+    FROM coord_workflow_tasks t
+    LEFT JOIN coord_workflow_tasks p ON p.id = t.parent_id AND p.coordinator = t.coordinator
+        AND (:project IS NULL OR p.coordinator_directory = :project)
+    WHERE (:project IS NULL OR t.coordinator_directory = :project)
+"""
+
+GRAPH_LINKS = {
+    "dependencies": """
+        JOIN coord_workflow_dependencies d ON d.task_id = t.id
+        JOIN coord_workflow_tasks related ON related.id = d.dependency_id
+            AND related.git_dir = t.git_dir
+    """,
+    "dependents": """
+        JOIN coord_workflow_dependencies d ON d.dependency_id = t.id
+        JOIN coord_workflow_tasks related ON related.id = d.task_id
+            AND related.git_dir = t.git_dir
+    """,
+    "children": "JOIN coord_workflow_tasks related ON related.parent_id = t.id",
+}
+
+WORKSPACE_SQL = f"""
+    SELECT id, SUBSTR(name, 1, 512) AS name, coordinator_directory AS project,
+           status, directory, branch, base, created_at, 'worktree' AS kind
+    FROM coord_workspaces WHERE (:project IS NULL OR coordinator_directory = :project)
+    UNION ALL
+    SELECT 'original:' || project, NULL, project, 'original', project,
+           NULL, NULL, NULL, 'original'
+    FROM ({PROJECTS_SQL}) WHERE (:project IS NULL OR project = :project)
+"""
+
+MESSAGES_SQL = """
+    SELECT m.id, t.id AS task_id, SUBSTR(t.title, 1, 512) AS task_title,
+           t.coordinator_directory AS project, m.from_address, m.to_address,
+           CASE WHEN m.from_address = 'coordinator' THEN 'coord-coordinator'
+                ELSE sender.role END AS from_role,
+           CASE WHEN m.to_address = 'coordinator' THEN 'coord-coordinator'
+                ELSE recipient.role END AS to_role,
+           SUBSTR(m.text, 1, 4096) AS text, m.state, m.created_at
+    FROM coord_workflow_direct_messages m
+    JOIN coord_workflow_tasks t ON t.id = m.task_id AND t.coordinator = m.coordinator
+        AND t.git_dir = m.git_dir
+    LEFT JOIN coord_workflow_tasks sender ON sender.id = m.from_address
+        AND sender.coordinator = t.coordinator AND sender.git_dir = t.git_dir
+        AND sender.coordinator_directory = t.coordinator_directory
+    LEFT JOIN coord_workflow_tasks recipient ON recipient.id = m.to_address
+        AND recipient.coordinator = t.coordinator AND recipient.git_dir = t.git_dir
+        AND recipient.coordinator_directory = t.coordinator_directory
+    WHERE (:project IS NULL OR t.coordinator_directory = :project)
+        AND (m.from_address = 'coordinator' OR sender.id IS NOT NULL)
+        AND (m.to_address = t.id OR (m.to_address = 'coordinator' AND m.from_address = t.id))
+"""
+
+TIMELINE_SQL = """
+    WITH scoped AS (
+        SELECT t.id, t.coordinator, t.coordinator_directory, t.status, t.revision,
+               SUBSTR(t.title, 1, 512) AS task_title, t.created_at
+        FROM coord_workflow_tasks t
+        WHERE (:project IS NULL OR t.coordinator_directory = :project)
+    ), timeline(
+        id, task_id, kind, status, previous_status, revision, created_at, seq,
+        outcome, review_task_id
+    ) AS (
+        SELECT 'event:' || e.seq, e.task_id, e.kind, e.status, e.previous_status,
+               e.revision, e.created_at, e.seq, NULL, NULL
+        FROM coord_workflow_activity e JOIN scoped t ON e.task_id = t.id
+        WHERE e.kind NOT IN ('checkpoint', 'acceptance_check')
+        UNION ALL
+        SELECT 'created:' || t.id, t.id, 'created', NULL, NULL, NULL, t.created_at, 0,
+               NULL, NULL
+        FROM scoped t
+        WHERE NOT EXISTS (
+            SELECT 1 FROM coord_workflow_activity WHERE task_id = t.id AND kind = 'created'
+        )
+        UNION ALL
+        SELECT 'terminal:' || t.id, t.id, t.status, t.status, NULL, t.revision, NULL, 0,
+               NULL, NULL
+        FROM scoped t WHERE t.status IN ('accepted', 'cancelled') AND NOT EXISTS (
+            SELECT 1 FROM coord_workflow_activity WHERE task_id = t.id AND kind = t.status
+        )
+        UNION ALL
+        SELECT 'checkpoint:' || p.rowid, p.task_id, 'checkpoint', NULL, NULL, p.revision,
+               COALESCE(e.created_at, p.saved_at), COALESCE(e.seq, 0), NULL, NULL
+        FROM coord_workflow_checkpoints p JOIN scoped t ON p.task_id = t.id
+        LEFT JOIN coord_workflow_activity e ON e.task_id = t.id AND e.kind = 'checkpoint'
+            AND e.reference = p.rowid
+        UNION ALL
+        SELECT 'acceptance:' || r.task_id || ':' || r.revision, r.task_id, 'acceptance_check',
+               NULL, NULL, r.revision, e.created_at, COALESCE(e.seq, 0),
+               CASE WHEN NOT json_valid(r.outcome) THEN NULL
+                    WHEN json_extract(r.outcome, '$.escalated') THEN 'escalated'
+                    WHEN json_array_length(r.outcome, '$.issues') > 0 THEN 'returned'
+                    WHEN json_array_length(r.outcome, '$.issues') = 0 THEN 'passed'
+                    ELSE NULL END,
+               reviewer.id
+        FROM coord_workflow_acceptance_results r JOIN scoped t ON r.task_id = t.id
+        LEFT JOIN coord_workflow_activity e ON e.task_id = t.id
+            AND e.kind = 'acceptance_check' AND e.reference = r.rowid
+        LEFT JOIN coord_workflow_tasks reviewer ON reviewer.id = r.review_task_id
+            AND reviewer.coordinator = t.coordinator
+            AND reviewer.coordinator_directory = t.coordinator_directory
+    )
+    SELECT h.id, h.task_id, t.task_title, t.coordinator_directory AS project,
+           h.kind, h.status, h.previous_status, h.revision, h.created_at,
+           h.outcome, h.review_task_id
+    FROM timeline h JOIN scoped t ON t.id = h.task_id
+"""
+
+
+class ActivityMetadata(TypedDict):
+    projects: list[str]
+    counts: dict[str, int]
+
+
+class ActivityView(ActivityMetadata):
+    rows: list[dict[str, object]]
+    total: int
+
+
+def projects(db: sqlite3.Connection) -> list[str]:
+    return [project for (project,) in db.execute(f"{PROJECTS_SQL} ORDER BY project")]
+
+
+def metadata(db: sqlite3.Connection, project: str | None) -> ActivityMetadata:
+    counts = dict.fromkeys(("running", "waiting", "closed"), 0)
+    for status, total in db.execute(
+        """SELECT CASE WHEN status IN ('running', 'stopping') THEN 'running'
+                       WHEN status IN ('accepted', 'cancelled') THEN 'closed'
+                       ELSE 'waiting' END, COUNT(*)
+           FROM coord_workflow_tasks WHERE (? IS NULL OR coordinator_directory = ?)
+           GROUP BY 1""",
+        (project, project),
+    ):
+        counts[status] = total
+    return {"projects": projects(db), "counts": counts}
+
+
+def graph_links(
+    db: sqlite3.Connection, rows: list[dict[str, object]], project: str | None
+) -> None:
+    selected = json.dumps([row["id"] for row in rows])
+    by_id = {str(row["id"]): row for row in rows}
+    for key, joins in GRAPH_LINKS.items():
+        links: dict[str, list[dict[str, object]]] = {task_id: [] for task_id in by_id}
+        for task_id, related_id, title, status in db.execute(
+            f"""WITH ranked AS (
+                    SELECT t.id AS task_id, related.id,
+                           SUBSTR(related.title, 1, 512) AS title, related.status,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY t.id ORDER BY related.created_at, related.rowid
+                           ) AS position
+                    FROM json_each(:selected) ids
+                    JOIN coord_workflow_tasks t ON t.id = ids.value
+                    {joins}
+                    WHERE related.coordinator = t.coordinator
+                        AND (:project IS NULL OR related.coordinator_directory = :project)
+                )
+                SELECT task_id, id, title, status FROM ranked
+                WHERE position <= :limit ORDER BY task_id, position""",
+            {"selected": selected, "project": project, "limit": LINK_LIMIT},
+        ):
+            links[task_id].append({"id": related_id, "title": title, "status": status})
+        for task_id, row in by_id.items():
+            row[key] = links[task_id]
+
+
+def activity(
+    store: Store, view: str, project: str | None, _task: str | None = None
+) -> ActivityView:
+    project = canonical(project) if project else None
+    queries = {
+        "team": (TEAM_SQL, TASK_ORDER),
+        "graph": (GRAPH_SQL, TASK_ORDER),
+        "workspaces": (WORKSPACE_SQL, "project, kind, created_at DESC, id"),
+        "messages": (MESSAGES_SQL, "m.seq DESC"),
+        "history": (
+            TIMELINE_SQL,
+            "julianday(h.created_at) DESC, h.seq DESC, h.id DESC",
+        ),
+        "decisions": (
+            TIMELINE_SQL
+            + """
+                WHERE h.kind IN ('accepted', 'cancelled', 'revised', 'retried', 'acceptance_check')
+            """,
+            "julianday(h.created_at) DESC, h.seq DESC, h.id DESC",
+        ),
+    }
+    query, order = queries[view]
+    params = {"project": project, "limit": ROW_LIMIT}
+    with store._conn() as db, db:
+        db.execute("BEGIN")
+        summary = metadata(db, project)
+        (total,) = db.execute(f"SELECT COUNT(*) FROM ({query})", params).fetchone()
+        rows: list[dict[str, object]] = [
+            dict(row)
+            for row in db.execute(f"{query} ORDER BY {order} LIMIT :limit", params)
+        ]
+        if view == "graph" and rows:
+            graph_links(db, rows, project)
+        if view == "workspaces":
+            for row in rows:
+                if row["kind"] == "original":
+                    directory = str(row["directory"])
+                    row["name"] = Path(directory).name or directory
+        return {**summary, "rows": rows, "total": total}
