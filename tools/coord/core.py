@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
-SCHEMA_VERSION = "6"
+SCHEMA_VERSION = "7"
 
 RATE_LIMIT_DEFAULT = 20
 HOP_LIMIT = 3
