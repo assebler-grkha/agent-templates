@@ -109,6 +109,16 @@ CREATE TABLE IF NOT EXISTS coord_workflow_tasks (
 );
 
 CREATE INDEX IF NOT EXISTS coord_workflow_directory ON coord_workflow_tasks(coordinator_directory, status);
+CREATE INDEX IF NOT EXISTS coord_workflow_parent ON coord_workflow_tasks(parent_id);
+
+CREATE TABLE IF NOT EXISTS coord_workflow_dependencies (
+    task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
+    dependency_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
+    PRIMARY KEY (task_id, dependency_id),
+    CHECK (task_id <> dependency_id)
+);
+
+CREATE INDEX IF NOT EXISTS coord_workflow_dependency ON coord_workflow_dependencies(dependency_id);
 
 CREATE TABLE IF NOT EXISTS coord_workflow_messages (
     id TEXT PRIMARY KEY,

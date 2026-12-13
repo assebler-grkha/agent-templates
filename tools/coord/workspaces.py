@@ -266,6 +266,18 @@ class WorkspaceManager:
                 raise NotFound(
                     "No workspaces of that coordinator in the current project"
                 )
+            if db.execute(
+                """SELECT 1 FROM coord_workflow_dependencies d
+                   JOIN coord_workflow_tasks dependent ON dependent.id = d.task_id
+                   JOIN coord_workflow_tasks prerequisite ON prerequisite.id = d.dependency_id
+                   WHERE dependent.coordinator = ? AND prerequisite.coordinator = ?
+                     AND (dependent.coordinator_directory = ?) <> (prerequisite.coordinator_directory = ?)
+                   LIMIT 1""",
+                (previous, previous, origin, origin),
+            ).fetchone():
+                raise Conflict(
+                    "Recovery would split dependent tasks between coordinators"
+                )
             # A workspace cannot have its ownership transferred apart from a live task using it.
             for workspace_id in candidates:
                 if db.execute(

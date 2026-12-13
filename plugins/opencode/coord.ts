@@ -270,11 +270,14 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
     await ctx.tool.transform((editor) => {
       editor.namespace({ name: "coord", description: "Делегирование задач основным агентам OpenCode" });
       editor.add({
-        name: "create", description: "Поставить задачу и запустить основную сессию. Укажите рабочую директорию или ID пространства Coord.",
+        name: "create", description: "Поставить задачу в очередь. Укажите рабочую директорию или ID пространства Coord. Запуск после принятия всех задач из depends_on, если они заданы.",
         options: toolOptions,
         input: input({ role: { type: "string", enum: roles }, title: string, description: string,
           context: string, rules: string, acceptance: string, directory: string, workspace_id: string,
-          worktree: { type: "boolean" }, base: string }, ["role", "title", "description", "acceptance"]),
+          worktree: { type: "boolean" }, base: string,
+          depends_on: { type: "array", items: { type: "string", minLength: 1 }, uniqueItems: true,
+            description: "ID существующих задач того же координатора в том же Git-репозитории." } },
+          ["role", "title", "description", "acceptance"]),
         execute: (args, context) => tool("create", args as object, context),
       });
       editor.add({
@@ -329,7 +332,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         },
       });
       editor.add({
-        name: "list", description: "Посмотреть связанные задачи, сессии, отчёты и рабочие места.",
+        name: "list", description: "Посмотреть связанные задачи, зависимости и блокеры запуска, сессии, отчёты и рабочие места.",
         options: toolOptions, input: input({}, []),
         execute: (_, context) => tool("list", {}, context),
       });

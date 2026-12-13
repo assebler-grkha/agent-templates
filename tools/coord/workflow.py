@@ -60,6 +60,94 @@ class Workflow:
             is not None
         )
 
+    @staticmethod
+    def tasks_with_dependencies(
+        db, *, task_id: str | None = None, session: str | None = None
+    ) -> list[dict]:
+        tasks: dict[str, dict] = {}
+        rows = db.execute(
+            """WITH visible(id) AS (
+                   SELECT id FROM coord_workflow_tasks WHERE id = :task_id
+                   UNION ALL
+                   SELECT id FROM coord_workflow_tasks WHERE :session IS NOT NULL
+                   AND :session IN (coordinator, requester, session_id)
+               )
+               SELECT t.*, d.dependency_id, prerequisite.status AS dependency_status
+               FROM visible v JOIN coord_workflow_tasks t ON t.id = v.id
+               LEFT JOIN coord_workflow_dependencies d ON d.task_id = t.id
+               LEFT JOIN coord_workflow_tasks prerequisite ON prerequisite.id = d.dependency_id
+               ORDER BY t.created_at, t.rowid, d.rowid""",
+            {"task_id": task_id, "session": session},
+        )
+        for row in rows:
+            if row["id"] not in tasks:
+                task = dict(row)
+                del task["dependency_id"], task["dependency_status"]
+                task["depends_on"] = []
+                task["blockers"] = []
+                tasks[row["id"]] = task
+            task = tasks[row["id"]]
+            dependency_id = row["dependency_id"]
+            status = row["dependency_status"]
+            if dependency_id:
+                task["depends_on"].append(dependency_id)
+                if task["status"] == "queued" and status != "accepted":
+                    task["blockers"].append({"id": dependency_id, "status": status})
+        return list(tasks.values())
+
+    @staticmethod
+    def add_dependencies(
+        db, task_id: str, dependency_ids: list[str], parent_id: str | None
+    ) -> None:
+        db.executemany(
+            "INSERT INTO coord_workflow_dependencies (task_id, dependency_id) VALUES (?,?)",
+            ((task_id, dependency_id) for dependency_id in dependency_ids),
+        )
+        # A parent also waits for its open children before it can report.
+        if (
+            parent_id
+            and db.execute(
+                """WITH RECURSIVE waiting(id) AS (
+                   VALUES (?)
+                   UNION
+                   SELECT prerequisite.id FROM waiting w
+                   JOIN coord_workflow_dependencies d ON d.task_id = w.id
+                   JOIN coord_workflow_tasks prerequisite ON prerequisite.id = d.dependency_id
+                   WHERE prerequisite.status NOT IN ('accepted', 'cancelled')
+                   UNION
+                   SELECT child.id FROM waiting w
+                   JOIN coord_workflow_tasks child ON child.parent_id = w.id
+                   WHERE child.status NOT IN ('accepted', 'cancelled')
+               )
+               SELECT 1 FROM waiting WHERE id = ?""",
+                (task_id, parent_id),
+            ).fetchone()
+        ):
+            raise Conflict(
+                f"Dependencies would force task {parent_id} and its new child to wait for each other"
+            )
+
+    def validate_dependencies(
+        self, db, value: object, coordinator: str, git_dir: str
+    ) -> list[str]:
+        if not isinstance(value, list) or any(
+            not isinstance(dependency_id, str) or not dependency_id.strip()
+            for dependency_id in value
+        ):
+            raise Invalid("depends_on must be a list of task IDs")
+        if len(set(value)) != len(value):
+            raise Invalid("depends_on must contain unique task IDs")
+        for dependency_id in value:
+            prerequisite = self.task(db, dependency_id)
+            if (prerequisite["coordinator"], prerequisite["git_dir"]) != (
+                coordinator,
+                git_dir,
+            ):
+                raise Forbidden(
+                    "Dependencies must belong to the same coordinator and Git repository"
+                )
+        return value
+
     def create(self, data: dict) -> dict:
         role = data.get("role")
         if role not in ROLES:
@@ -75,11 +163,11 @@ class Workflow:
         mode = data.get("worktree", False)
         with self.transaction() as db:
             existing = db.execute(
-                "SELECT * FROM coord_workflow_tasks WHERE request_key = ?",
+                "SELECT id FROM coord_workflow_tasks WHERE request_key = ?",
                 (data["key"],),
             ).fetchone()
             if existing:
-                return dict(existing)
+                return self.tasks_with_dependencies(db, task_id=existing["id"])[0]
             requester = data["session"]
             parent = db.execute(
                 "SELECT * FROM coord_workflow_tasks WHERE session_id = ?", (requester,)
@@ -102,6 +190,9 @@ class Workflow:
             )
             if parent and parent["git_dir"] != git_dir:
                 raise Forbidden("A delegated task must stay in the same Git repository")
+            dependency_ids = self.validate_dependencies(
+                db, data.get("depends_on", []), coordinator, git_dir
+            )
             if not branch and (mode or writable):
                 raise Conflict("Choose a checkout on a local branch")
             base = data.get("base") or branch
@@ -159,14 +250,23 @@ class Workflow:
                     iso_now(),
                 ),
             )
-            return self.task(db, task_id)
+            if dependency_ids:
+                self.add_dependencies(
+                    db, task_id, dependency_ids, parent["id"] if parent else None
+                )
+            return self.tasks_with_dependencies(db, task_id=task_id)[0]
 
     def dispatch(self, origin: str) -> dict:
         with self.transaction() as db:
             row = db.execute(
-                """SELECT * FROM coord_workflow_tasks WHERE coordinator_directory = ? AND
-                   (status IN ('queued', 'creating', 'start') OR (status = 'running' AND initial_sent = 0))
-                   ORDER BY CASE status WHEN 'queued' THEN 1 ELSE 0 END, rowid LIMIT 1""",
+                """SELECT t.* FROM coord_workflow_tasks t WHERE t.coordinator_directory = ? AND
+                   (t.status IN ('queued', 'creating', 'start') OR (t.status = 'running' AND t.initial_sent = 0))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM coord_workflow_dependencies d
+                       JOIN coord_workflow_tasks prerequisite ON prerequisite.id = d.dependency_id
+                       WHERE d.task_id = t.id AND prerequisite.status <> 'accepted'
+                   )
+                   ORDER BY CASE t.status WHEN 'queued' THEN 1 ELSE 0 END, t.rowid LIMIT 1""",
                 (canonical(origin),),
             ).fetchone()
             if not row:
@@ -498,11 +598,11 @@ class Workflow:
                     )
                     return {"tasks": [dict(row) for row in rows]}
                 case "list":
-                    rows = db.execute(
-                        "SELECT * FROM coord_workflow_tasks WHERE coordinator = ? OR requester = ? OR session_id = ? ORDER BY created_at",
-                        (data["session"],) * 3,
-                    )
-                    return {"tasks": [dict(row) for row in rows]}
+                    return {
+                        "tasks": self.tasks_with_dependencies(
+                            db, session=data["session"]
+                        )
+                    }
                 case "notifications":
                     notices = db.execute(
                         """SELECT m.* FROM coord_workflow_messages m JOIN coord_workflow_tasks t ON t.id = m.task_id
