@@ -120,6 +120,16 @@ CREATE TABLE IF NOT EXISTS coord_workflow_tasks (
 CREATE INDEX IF NOT EXISTS coord_workflow_directory ON coord_workflow_tasks(coordinator_directory, status);
 CREATE INDEX IF NOT EXISTS coord_workflow_parent ON coord_workflow_tasks(parent_id);
 
+CREATE TABLE IF NOT EXISTS coord_experience_publications (
+    task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id)
+);
+
+CREATE TABLE IF NOT EXISTS coord_experience_trials (
+    task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id),
+    budget_limits TEXT NOT NULL,
+    delivered_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS coord_workflow_acceptance (
     task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id),
     checks TEXT NOT NULL,

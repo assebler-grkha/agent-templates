@@ -13,6 +13,7 @@ from typing import Iterator
 import acceptance as verification
 import budgets
 import dashboard
+import experience
 import scheduling
 from conflicts import declarations, inspect_conflicts, task_ids
 from core import Conflict, Forbidden, Invalid, NotFound, Store, iso_now, new_id, now_ts
@@ -294,12 +295,37 @@ class Workflow:
             raise Invalid("Title, description and acceptance criteria are required")
         writable = ROLES[role]
         mode = data.get("worktree", False)
+        lesson_ids = (
+            experience.selection(data["experience_ids"])
+            if "experience_ids" in data
+            else None
+        )
         with self.transaction() as db:
+            if lesson_ids is not None:
+                experience.require_coordinator(db, data)
             existing = db.execute(
-                "SELECT id FROM coord_workflow_tasks WHERE request_key = ?",
+                """SELECT id, requester, coordinator_directory, brief
+                   FROM coord_workflow_tasks WHERE request_key = ?""",
                 (data["key"],),
             ).fetchone()
             if existing:
+                snapshots = json.loads(existing["brief"]).get("experience")
+                if existing["requester"] != data["session"]:
+                    raise Forbidden("Task request belongs to another session")
+                if snapshots is not None and (
+                    existing["coordinator_directory"] != canonical(data["origin"])
+                    or data["agent"] != "coord-coordinator"
+                ):
+                    raise Forbidden(
+                        "Experience selection belongs to another project or role"
+                    )
+                original_ids = (
+                    None if snapshots is None else [entry["id"] for entry in snapshots]
+                )
+                if original_ids != lesson_ids:
+                    raise Conflict(
+                        "Task request already uses a different experience selection"
+                    )
                 return self.tasks_with_dependencies(db, task_id=existing["id"])[0]
             requester = data["session"]
             parent = self.delegation_parent(db, data)
@@ -317,6 +343,15 @@ class Workflow:
             )
             if parent and parent["git_dir"] != git_dir:
                 raise Forbidden("A delegated task must stay in the same Git repository")
+            selected_experience = {}
+            if lesson_ids is not None:
+                if parent or checkout(coord_dir)[1] != git_dir:
+                    raise Forbidden(
+                        "Only the coordinator can select experience for the current project"
+                    )
+                selected_experience["experience"] = experience.snapshots(
+                    db, coord_dir, lesson_ids
+                )
             dependency_ids = self.validate_dependencies(
                 db, data.get("depends_on", []), coordinator, git_dir
             )
@@ -345,6 +380,7 @@ class Workflow:
                         for field in ("description", "context", "rules", "acceptance")
                     },
                     **declarations(data),
+                    **selected_experience,
                     **(
                         {"model": budgets.model_ref(data["model"])}
                         if "model" in data
@@ -386,6 +422,8 @@ class Workflow:
                 self.add_dependencies(
                     db, task_id, dependency_ids, parent["id"] if parent else None
                 )
+            if lesson_ids is not None:
+                experience.register_trial(db, task_id, coord_dir, coordinator)
             verification.register_policy(db, task_id, data)
             return self.tasks_with_dependencies(db, task_id=task_id)[0]
 
@@ -758,8 +796,18 @@ class Workflow:
                 self.fail(db, task, message)
             return self.task(db, task_id)
 
-    def started(self, task_id: str, revision: int) -> dict:
+    def started(
+        self, task_id: str, revision: int, acknowledgment: dict | None = None
+    ) -> dict:
         with self.transaction() as db:
+            if acknowledgment is not None and "experience_ids" in acknowledgment:
+                experience.acknowledge(
+                    db,
+                    self.task(db, task_id),
+                    revision,
+                    acknowledgment.get("session"),
+                    acknowledgment["experience_ids"],
+                )
             db.execute(
                 "UPDATE coord_workflow_tasks SET initial_sent = 1 WHERE id = ? AND revision = ?",
                 (task_id, revision),
@@ -1170,6 +1218,14 @@ class Workflow:
         if handler:
             return handler(data)
         match operation:
+            case "experience":
+                origin = canonical(message_string(data.get("origin"), 8_192, "origin"))
+                if data.get("action") == "save":
+                    with self.transaction() as db:
+                        return experience.command(db, origin, data)
+                with self.store._conn() as db, db:
+                    db.execute("BEGIN")
+                    return experience.command(db, origin, data)
             case "budget":
                 with self.transaction() as db:
                     return budgets.report(db, canonical(data["origin"]), data)
@@ -1195,7 +1251,7 @@ class Workflow:
             case "failed":
                 return self.failed(data["id"], data["message"], data.get("revision"))
             case "started":
-                return self.started(data["id"], data["revision"])
+                return self.started(data["id"], data["revision"], data)
             case "session-ended":
                 return self.session_ended(data["session"], deleted=data["deleted"])
             case "cleanup":
