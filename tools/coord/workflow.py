@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import subprocess
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,6 +21,21 @@ ROLES = {
     "coord-reviewer": False,
     "coord-researcher": False,
 }
+MESSAGE_STATES = ("running", "reported")
+MESSAGE_FIELDS = ("id", "from_address", "to_address", "text", "created_at", "state")
+MESSAGE_PAGE_SIZE = 50
+
+
+def message_string(value: object, limit: int, field: str) -> str:
+    if isinstance(value, str) and value.strip():
+        try:
+            if len(value.encode("utf-8")) <= limit:
+                return value
+        except UnicodeEncodeError as error:
+            raise Invalid(f"{field} must be valid UTF-8") from error
+    raise Invalid(
+        f"{field} must have 1–{limit} UTF-8 bytes and contain non-whitespace text"
+    )
 
 
 class Workflow:
@@ -226,6 +242,225 @@ class Workflow:
                 (notice_id, task["id"], recipient, message),
             )
 
+    @staticmethod
+    def message_actor(
+        db: sqlite3.Connection, data: dict
+    ) -> tuple[sqlite3.Row | None, str, str, str]:
+        session = message_string(data.get("session"), 128, "Session")
+        origin = canonical(message_string(data.get("origin"), 8192, "Directory"))
+        agent = data.get("agent")
+        actor = db.execute(
+            "SELECT * FROM coord_workflow_tasks WHERE session_id = ?", (session,)
+        ).fetchone()
+        if (actor["role"] if actor else "coord-coordinator") != agent:
+            raise Forbidden(
+                "Coord messaging is limited to the assigned primary session"
+            )
+        scope_directory = actor["coordinator_directory"] if actor else origin
+        _, git_dir, _ = checkout(origin)
+        if actor and (
+            actor["git_dir"] != git_dir
+            or (scope_directory != origin and checkout(scope_directory)[1] != git_dir)
+        ):
+            raise Forbidden("Coord messaging requires the coordinator's Git repository")
+        return (
+            actor,
+            actor["coordinator"] if actor else session,
+            git_dir,
+            scope_directory,
+        )
+
+    def send_message(self, data: dict) -> dict:
+        address = message_string(data.get("to"), 128, "Recipient")
+        text = message_string(data.get("text"), 4096, "Message")
+        key = message_string(data.get("key"), 512, "Request key")
+        with self.transaction() as db:
+            actor, coordinator, git_dir, directory = self.message_actor(db, data)
+            session = data["session"]
+            previous = db.execute(
+                "SELECT * FROM coord_workflow_direct_messages WHERE sender = ? AND request_key = ?",
+                (session, key),
+            ).fetchone()
+            if previous:
+                if (
+                    previous["coordinator"],
+                    previous["git_dir"],
+                    previous["to_address"],
+                    previous["text"],
+                ) != (coordinator, git_dir, address, text):
+                    raise Conflict(
+                        "This request key has already been used for another message"
+                    )
+                return {"message": {field: previous[field] for field in MESSAGE_FIELDS}}
+            if actor and actor["status"] not in MESSAGE_STATES:
+                raise Forbidden("Only an active primary task may send a message")
+            if address == "coordinator":
+                task, recipient = actor, coordinator
+            else:
+                task = db.execute(
+                    """SELECT id, session_id FROM coord_workflow_tasks
+                       WHERE id = ? AND coordinator = ? AND git_dir = ?
+                         AND coordinator_directory = ? AND session_id IS NOT NULL
+                         AND status IN (?, ?)""",
+                    (address, coordinator, git_dir, directory, *MESSAGE_STATES),
+                ).fetchone()
+                recipient = task["session_id"] if task else None
+            if not task or not recipient or recipient == session:
+                raise NotFound("Coord recipient is unavailable")
+            message_id = new_id("direct")
+            db.execute(
+                """INSERT INTO coord_workflow_direct_messages
+                   (id, request_key, task_id, coordinator, git_dir, sender, recipient,
+                    from_address, to_address, text, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    message_id,
+                    key,
+                    task["id"],
+                    coordinator,
+                    git_dir,
+                    session,
+                    recipient,
+                    actor["id"] if actor else "coordinator",
+                    address,
+                    text,
+                    iso_now(),
+                ),
+            )
+            row = db.execute(
+                "SELECT * FROM coord_workflow_direct_messages WHERE id = ?",
+                (message_id,),
+            ).fetchone()
+            return {"message": {field: row[field] for field in MESSAGE_FIELDS}}
+
+    def message_recipients(self, data: dict) -> dict:
+        after = data.get("after", "")
+        if after != "":
+            after = message_string(after, 128, "Recipient cursor")
+        with self.store._conn() as db:
+            actor, coordinator, git_dir, directory = self.message_actor(db, data)
+            if actor and actor["status"] not in MESSAGE_STATES:
+                return {"recipients": [], "next_after": None}
+            rows = db.execute(
+                """SELECT id AS address, title, role FROM coord_workflow_tasks
+                   WHERE coordinator = ? AND git_dir = ? AND coordinator_directory = ?
+                     AND session_id <> ? AND id > ? AND status IN (?, ?)
+                   ORDER BY id LIMIT ?""",
+                (
+                    coordinator,
+                    git_dir,
+                    directory,
+                    data["session"],
+                    after,
+                    *MESSAGE_STATES,
+                    MESSAGE_PAGE_SIZE + 1,
+                ),
+            ).fetchall()
+            recipients = [dict(row) for row in rows[:MESSAGE_PAGE_SIZE]]
+            if actor and not after:
+                recipients.insert(
+                    0, {"address": "coordinator", "role": "coord-coordinator"}
+                )
+            return {
+                "recipients": recipients,
+                "next_after": rows[MESSAGE_PAGE_SIZE - 1]["address"]
+                if len(rows) > MESSAGE_PAGE_SIZE
+                else None,
+            }
+
+    def message_inbox(self, data: dict) -> dict:
+        limit = data.get("limit", 20)
+        if type(limit) is not int or not 1 <= limit <= MESSAGE_PAGE_SIZE:
+            raise Invalid(
+                f"Message page size must be an integer from 1 to {MESSAGE_PAGE_SIZE}"
+            )
+        before = data.get("before")
+        if before is not None:
+            before = message_string(before, 128, "Message cursor")
+        with self.store._conn() as db:
+            _, coordinator, git_dir, directory = self.message_actor(db, data)
+            session = data["session"]
+            rows = db.execute(
+                """WITH mailbox AS (
+                       SELECT m.* FROM coord_workflow_direct_messages m
+                       JOIN coord_workflow_tasks t ON t.id = m.task_id
+                       WHERE m.coordinator = ? AND m.git_dir = ?
+                         AND t.coordinator = m.coordinator AND t.coordinator_directory = ?
+                         AND (m.sender = ? OR m.recipient = ?)
+                   )
+                   SELECT * FROM mailbox
+                   WHERE ? IS NULL OR seq < (SELECT seq FROM mailbox WHERE id = ?)
+                   ORDER BY seq DESC LIMIT ?""",
+                (
+                    coordinator,
+                    git_dir,
+                    directory,
+                    session,
+                    session,
+                    before,
+                    before,
+                    limit + 1,
+                ),
+            ).fetchall()
+            return {
+                "messages": [
+                    {field: row[field] for field in MESSAGE_FIELDS}
+                    for row in rows[:limit]
+                ],
+                "next_before": rows[limit - 1]["id"] if len(rows) > limit else None,
+            }
+
+    @staticmethod
+    def pending_direct_messages(db: sqlite3.Connection, origin: str) -> list[dict]:
+        rows = db.execute(
+            """SELECT m.id, m.task_id, m.recipient, m.text, m.from_address, m.git_dir
+               FROM coord_workflow_direct_messages m
+               JOIN coord_workflow_tasks t ON t.id = m.task_id
+               WHERE t.coordinator_directory = ? AND t.coordinator = m.coordinator
+                 AND t.git_dir = m.git_dir AND m.state = 'pending' AND m.retry_after <= ?
+                 AND (m.recipient = m.coordinator OR
+                      (m.recipient = t.session_id AND t.status IN (?, ?)))
+               ORDER BY m.seq LIMIT 20""",
+            (origin, now_ts(), *MESSAGE_STATES),
+        ).fetchall()
+        if not rows:
+            return []
+        try:
+            _, git_dir, _ = checkout(origin)
+        except Conflict:
+            return []
+        return [
+            dict(
+                id=row["id"],
+                task_id=row["task_id"],
+                recipient=row["recipient"],
+                text=row["text"],
+                from_address=row["from_address"],
+            )
+            for row in rows
+            if row["git_dir"] == git_dir
+        ]
+
+    @staticmethod
+    def settle_direct_message(
+        db: sqlite3.Connection, operation: str, data: dict
+    ) -> None:
+        state = "delivered" if operation == "ack" else "pending"
+        if operation == "defer" and data.get("discarded") is True:
+            state = "discarded"
+        db.execute(
+            """UPDATE coord_workflow_direct_messages SET state = ?, retry_after = ?
+               WHERE id = ? AND state = 'pending' AND task_id IN (
+                   SELECT id FROM coord_workflow_tasks WHERE coordinator_directory = ?
+               )""",
+            (
+                state,
+                now_ts() + 30 if state == "pending" else 0,
+                data["id"],
+                canonical(data["origin"]),
+            ),
+        )
+
     def fail(self, db, task: dict, message: str) -> None:
         db.execute(
             "UPDATE coord_workflow_tasks SET status = 'failed', error = ? WHERE id = ?",
@@ -254,6 +489,12 @@ class Workflow:
 
     def session_ended(self, session: str, *, deleted: bool) -> dict:
         with self.transaction() as db:
+            if deleted:
+                db.execute(
+                    """UPDATE coord_workflow_direct_messages SET state = 'discarded'
+                       WHERE recipient = ? AND state = 'pending'""",
+                    (session,),
+                )
             row = db.execute(
                 "SELECT * FROM coord_workflow_tasks WHERE session_id = ?",
                 (session,),
@@ -471,6 +712,9 @@ class Workflow:
             "stopped": self.stopped,
             "report": self.report,
             "decide": self.decide,
+            "send": self.send_message,
+            "recipients": self.message_recipients,
+            "inbox": self.message_inbox,
         }
         handler = handlers.get(operation)
         if handler:
@@ -504,19 +748,29 @@ class Workflow:
                     )
                     return {"tasks": [dict(row) for row in rows]}
                 case "notifications":
+                    origin = canonical(data["origin"])
                     notices = db.execute(
                         """SELECT m.* FROM coord_workflow_messages m JOIN coord_workflow_tasks t ON t.id = m.task_id
                            WHERE t.coordinator_directory = ? AND m.delivered = 0 AND m.retry_after <= ? ORDER BY m.rowid LIMIT 20""",
-                        (canonical(data["origin"]), now_ts()),
+                        (origin, now_ts()),
                     )
-                    return {"notifications": [dict(row) for row in notices]}
+                    return {
+                        "notifications": [dict(row) for row in notices]
+                        + self.pending_direct_messages(db, origin)
+                    }
                 case "ack":
+                    if data["id"].startswith("direct-"):
+                        self.settle_direct_message(db, operation, data)
+                        return {"ok": True}
                     db.execute(
                         "UPDATE coord_workflow_messages SET delivered = 1 WHERE id = ?",
                         (data["id"],),
                     )
                     return {"ok": True}
                 case "defer":
+                    if data["id"].startswith("direct-"):
+                        self.settle_direct_message(db, operation, data)
+                        return {"ok": True}
                     db.execute(
                         "UPDATE coord_workflow_messages SET retry_after = ? WHERE id = ?",
                         (now_ts() + 30, data["id"]),

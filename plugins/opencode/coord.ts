@@ -13,7 +13,7 @@ const python = promisify(execFile);
 type ToolContext = { sessionID: string; agent: string; messageID: string; id: string };
 type Task = { id: string; title: string; status: string; directory: string; role: string;
   requester: string; session_id: string | null; brief: string; managed: number; revision: number };
-type Notice = { id: string; task_id: string; recipient: string; text: string };
+type Notice = { id: string; task_id: string; recipient: string; text: string; from_address?: string };
 type Workspace = { id: string; directory: string; status: string };
 type RecoveryCandidate = { id: string; name: string; coordinator: string };
 
@@ -134,6 +134,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           `Контекст:\n${brief.context}`,
           `Ограничения:\n${brief.rules}`,
           `Критерии приёмки:\n${brief.acceptance}`,
+          "Для переписки используй coord_send, coord_recipients и coord_inbox.",
           `Передай результат через coord_report с id ${task.id} и revision ${task.revision}.`,
         ].join("\n\n"),
       });
@@ -192,17 +193,20 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       }
       const { notifications } = await request<{ notifications: Notice[] }>("notifications");
       for (const notice of notifications) {
+        const sender = notice.from_address === "coordinator" ? "координатор" : notice.from_address;
         try {
           await ctx.session.synthetic({
             sessionID: notice.recipient, id: openCodeID("msg", notice.id), delivery: "queue",
             resume: true,
-            description: "Сообщение Coord",
-            text: `Событие Coord по задаче ${notice.task_id}. Используй данные отчёта, чтобы продолжить процесс.\n\n${notice.text}`,
+            description: sender ? "Прямое сообщение Coord" : "Событие Coord",
+            text: sender
+              ? `Прямое сообщение Coord · отправитель ${sender}\n\n${notice.text}`
+              : `Событие Coord по задаче ${notice.task_id}. Используй данные отчёта, чтобы продолжить процесс.\n\n${notice.text}`,
           });
           await request("ack", { id: notice.id });
         } catch (error) {
           console.warn(`[Coord] ${notice.id}: ${String(error)}`);
-          await request("defer", { id: notice.id });
+          await request("defer", { id: notice.id, discarded: Boolean(sender) && missingSession(error) });
         }
       }
       await reconcile();
@@ -226,6 +230,14 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           schedule();
           return { content: JSON.stringify(result) };
         });
+    }
+
+    async function messageTool(operation: string, input: object, context: ToolContext) {
+      const session = await ctx.session.get({ sessionID: context.sessionID });
+      if (session.parentID) {
+        throw new Error("Переписка Coord доступна основным сессиям.");
+      }
+      return tool(operation, input, context);
     }
 
     async function taskFor(session: string, id: string) {
@@ -332,6 +344,24 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         name: "list", description: "Посмотреть связанные задачи, сессии, отчёты и рабочие места.",
         options: toolOptions, input: input({}, []),
         execute: (_, context) => tool("list", {}, context),
+      });
+      editor.add({
+        name: "send", description: "Отправить прямое сообщение в coordinator или по ID задачи из coord_recipients. Для результата используй coord_report.",
+        options: toolOptions,
+        input: input({ to: { ...string, maxLength: 128 }, text: { ...string, maxLength: 4096 } }, ["to", "text"]),
+        execute: (args, context) => messageTool("send", args as object, context),
+      });
+      editor.add({
+        name: "recipients", description: "Посмотреть адресатов переписки в своей группе Coord. Для следующей страницы передай next_after как after.",
+        options: toolOptions,
+        input: input({ after: { ...string, maxLength: 128 } }, []),
+        execute: (args, context) => messageTool("recipients", args as object, context),
+      });
+      editor.add({
+        name: "inbox", description: "Посмотреть свои входящие и отправленные сообщения Coord. Для более ранних сообщений передай next_before как before.",
+        options: toolOptions,
+        input: input({ before: { ...string, maxLength: 128 }, limit: { type: "integer", minimum: 1, maximum: 50 } }, []),
+        execute: (args, context) => messageTool("inbox", args as object, context),
       });
       editor.add({
         name: "report", description: "Сдать результат или передать блокер либо вопрос по назначенной задаче.",
