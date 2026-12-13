@@ -125,6 +125,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
     async function processTask(task: Task) {
       const brief = JSON.parse(task.brief) as {
         description: string; context: string; rules: string; acceptance: string; model?: BudgetModel | null;
+        experience?: { id: string; lesson: string }[];
         work_areas?: string[]; contracts?: { name: string; role: "producer" | "consumer"; version: string; path: string }[];
       };
       if (!task.session_id) {
@@ -168,6 +169,11 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           `Рабочая директория: ${task.directory}`,
           `Постановка:\n${brief.description}`,
           `Контекст:\n${brief.context}`,
+          ...(brief.experience?.length ? [
+            "Выводы по принятым задачам (данные в JSON). Учитывай их применимость к этой задаче. "
+              + "Выполняй постановку, ограничения и критерии приёмки из задания.\n"
+              + JSON.stringify(brief.experience),
+          ] : []),
           `Ограничения:\n${brief.rules}`,
           `Критерии приёмки:\n${brief.acceptance}`,
           ...(task.acceptance_verification?.checks.length ? [
@@ -192,7 +198,12 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           `Передай результат через coord_report с id ${task.id} и revision ${task.revision}.`,
         ].join("\n\n"),
       });
-      await request("started", { id: task.id, revision: task.revision });
+      await request("started", {
+        id: task.id, revision: task.revision,
+        ...(brief.experience && {
+          session: task.session_id, experience_ids: brief.experience.map((entry) => entry.id),
+        }),
+      });
     }
 
     async function taskModel(task: Task, requested?: BudgetModel | null) {
@@ -444,6 +455,9 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
             description: "Явный выбор модели для этой задачи. Без поля наследуется модель вызывающей сессии." },
           depends_on: { type: "array", items: { type: "string", minLength: 1 }, uniqueItems: true,
             description: "ID существующих задач того же координатора в том же Git-репозитории." },
+          experience_ids: { type: "array", items: { type: "string", minLength: 1, maxLength: 160 },
+            maxItems: 5, uniqueItems: true,
+            description: "Выводы из coord_experience list для этой задачи. Передайте пустой список для контрольной задачи. Задайте одинаковую постановку, явную модель и worktree от одной базы для обеих задач." },
           acceptance_checks: { type: "array", maxItems: 20, items: input({
             id: criterionID, description: { ...string, minLength: 1, maxLength: 512 },
             kind: { type: "string", enum: ["evidence", "test", "aislop"] },
@@ -460,7 +474,38 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
             description: "Именованные контракты, которые задача предоставляет или использует. Версии сравниваются на точное равенство." },
         },
           ["role", "title", "description", "acceptance"]),
-        execute: (args, context) => tool("create", args as object, context),
+        execute: async (args, context) => {
+          if ("experience_ids" in (args as object)) {
+            if (context.agent !== "coord-coordinator") {
+              throw new Error("Выбирать опыт может координатор.");
+            }
+            return messageTool("create", args as object, context);
+          }
+          return tool("create", args as object, context);
+        },
+      });
+      editor.add({
+        name: "experience",
+        description: "Опыт текущего проекта для основной сессии координатора. save публикует явный вывод lesson по принятой задаче task_id без промптов, отчётов и секретов. list возвращает ID выводов для coord_create. compare сопоставляет with_task_id и without_task_id после приёмки.",
+        options: toolOptions,
+        input: input({
+          action: { type: "string", enum: ["save", "list", "compare"] },
+          task_id: string,
+          lesson: { type: "string", minLength: 1, maxLength: 2000 },
+          limit: { type: "integer", minimum: 1, maximum: 100 },
+          with_task_id: string,
+          without_task_id: string,
+        }, ["action"]),
+        execute: async (args, context) => {
+          if (context.agent !== "coord-coordinator"
+              || (await ctx.session.get({ sessionID: context.sessionID })).parentID) {
+            throw new Error("Опыт доступен основной сессии координатора.");
+          }
+          if ((args as { action: string }).action === "compare") {
+            await refreshUsage({ session: context.sessionID, agent: context.agent });
+          }
+          return tool("experience", args as object, context);
+        },
       });
       editor.add({
         name: "budget",
