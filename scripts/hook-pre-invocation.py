@@ -62,9 +62,8 @@ BACKOFF_TTL_SECONDS = 24 * 3600
 # Never persisted to rule files: it vanishes on its own once git appears.
 GIT_MISSING_NOTICE = (
     "[Auto-Init Notice] В проекте есть правила, но на этой машине не найден git: "
-    "шаги git init/commit/remote при инициализации были пропущены. "
-    "Предложи пользователю установить git, затем выполни git init -b main, "
-    "первый коммит и подключение remote вручную."
+    "Инициализация Git и подключение remote были пропущены. "
+    "Предложи пользователю установить Git."
 )
 
 
@@ -234,7 +233,7 @@ def main():
             f"[Autonomous Auto-Init] Проект '{project_name}' успешно инициализирован до первого шага: "
             f"созданы AGENTS.md, docs/, навигационные индексы и домен в AgentDB."
             + (
-                " Git на этой машине не найден: шаги git init/commit/remote пропущены. "
+                " Git на этой машине не найден: инициализация Git и подключение remote пропущены. "
                 "Предложи пользователю установить git."
                 if git_skipped
                 else " Git-репозиторий и remote настроены."

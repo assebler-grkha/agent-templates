@@ -101,6 +101,15 @@ def _clamp_limit(limit: int, default: int = 10, maximum: int = 200) -> int:
     return max(1, min(limit, maximum))
 
 
+def _read_metadata(metadata: str | None) -> dict:
+    try:
+        value = json.loads(metadata) if metadata else {}
+    except (ValueError, TypeError):
+        logger.warning("Ignoring invalid metadata in an existing AgentDB document")
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 @mcp.tool()
 def agentdb_search(query: str, domain: str | None = None, limit: int = 10) -> str:
     """Search documents in AgentDB by keyword matching.
@@ -142,7 +151,7 @@ def agentdb_search(query: str, domain: str | None = None, limit: int = 10) -> st
                 "id": doc_id,
                 "domain": doc_domain,
                 "content": content[:500] + ("..." if len(content) > 500 else ""),
-                "metadata": json.loads(metadata) if metadata else {},
+                "metadata": _read_metadata(metadata),
                 "created_at": created_at,
             }
         )
@@ -172,28 +181,27 @@ def agentdb_store(
     Returns:
         Confirmation message
     """
+    try:
+        value = json.loads(metadata) if metadata is not None else {}
+    except ValueError:
+        return json.dumps({"error": "Metadata must be a valid JSON object"})
+    if not isinstance(value, dict):
+        return json.dumps({"error": "Metadata must be a valid JSON object"})
+
     conn = _get_conn()
-    now = datetime.now().isoformat()
-
-    existing = conn.execute(
-        "SELECT id FROM documents WHERE id = ?", (doc_id,)
-    ).fetchone()
-
-    if existing:
-        conn.execute(
-            "UPDATE documents SET content = ?, metadata = ?, created_at = ? WHERE id = ?",
-            (content, metadata or "{}", now, doc_id),
-        )
-        msg = f"Updated: {doc_id} ({domain})"
-    else:
-        conn.execute(
-            "INSERT INTO documents (id, domain, content, metadata, created_at) VALUES (?, ?, ?, ?, ?)",
-            (doc_id, domain, content, metadata or "{}", now),
-        )
-        msg = f"Saved: {doc_id} ({domain})"
-
-    conn.commit()
-    conn.close()
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute("SELECT 1 FROM documents WHERE id = ?", (doc_id,)).fetchone()
+            conn.execute(
+                """INSERT INTO documents (id, domain, content, metadata, created_at) VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET content=excluded.content, metadata=excluded.metadata,
+                   created_at=excluded.created_at""",
+                (doc_id, domain, content, json.dumps(value, ensure_ascii=False), datetime.now().isoformat()),
+            )
+        msg = f"{'Updated' if existing else 'Saved'}: {doc_id} ({domain})"
+    finally:
+        conn.close()
     return msg
 
 
@@ -300,7 +308,7 @@ def agentdb_get(doc_id: str) -> str:
             "id": doc[0],
             "domain": doc[1],
             "content": doc[2],
-            "metadata": json.loads(doc[3]) if doc[3] else {},
+            "metadata": _read_metadata(doc[3]),
             "created_at": doc[4],
         },
         ensure_ascii=False,

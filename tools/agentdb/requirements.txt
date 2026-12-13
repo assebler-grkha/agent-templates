@@ -1,1 +1,2 @@
-fastmcp>=2.0
+# OpenCode 2.5 expects the MCP handshake used by FastMCP 2 and 3.
+fastmcp>=2.0,<4

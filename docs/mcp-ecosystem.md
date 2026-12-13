@@ -29,7 +29,7 @@ flowchart TD
 
 ## Graceful degradation (бандл)
 
-`agentdb` (память) — **завендорен** (`tools/agentdb/server.py`): установщик копирует его в рантайм (`~/.agent-templates/tools/agentdb/`), ставит `fastmcp` и регистрирует MCP-запись `agentdb` в `opencode.json`. БД по умолчанию — `~/.agent-templates/agentdb/memory.db` (переопределяется через `--db`, `$AGENTDB_PATH` / `$OPENCODE_AGENTDB_PATH`; существующая legacy-БД pathfinder переиспользуется автоматически). `codebase-memory-mcp` (граф кода) остаётся **внешним** сервером, в бандл не входит. `aislop` — завендорен (`tools/aislop/dist/`).
+В состав репозитория входят MCP-серверы `agentdb`, `aislop` и `arch-tree`. [Установщик OpenCode V2](../README.md#полная-установка-в-opencode-v2) переносит их в `~/.agent-templates` и подключает через глобальную конфигурацию OpenCode. AgentDB использует ту же SQLite-базу, что и Coord. `codebase-memory-mcp` устанавливается отдельно.
 
 - Если инструментов `agentdb_agentdb_*` нет в списке — работай без долгосрочной памяти, не выдумывай её наличие, в конце сессии предложи переустановить бандл (`scripts/install.ps1` / `scripts/install.sh`) — он разворачивает сервер agentdb.
 - Если нет `codebase-memory-mcp_search_graph`/`codebase-memory-mcp_trace_path` — падай назад на текстовый поиск (grep/glob), это штатный слой 3.

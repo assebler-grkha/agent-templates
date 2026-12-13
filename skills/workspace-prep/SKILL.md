@@ -17,7 +17,7 @@ description: Быстрая подготовка нового или сущес�
 2. **Развертывание структуры и правил**:
     - Запуск init-скрипта по платформе: `scripts/init-workspace.ps1` (Windows) или `scripts/init-workspace.sh` (Linux/macOS) — создание `docs/`, `scratch/`, `.gitignore`, `.dockerignore`, `.env.example`, `README.md`, `AGENTS.md`.
 3. **Обязательная инициализация Git и привязка Remote**:
-   - Проверка наличия Git (`git status`). При отсутствии — `git init -b main`, добавление структуры и первый коммит.
+   - Проверь репозиторий командой `git status`. Скрипт создаёт репозиторий через `git init -b main` при необходимости. Индекс и историю меняй только при отдельном запросе на коммит.
    - **Запрос у пользователя**: Спросить URL удаленного репозитория: *"Укажите URL remote репозитория (GitHub/GitLab) для подключения origin:"*.
     - Выполнить `git remote add origin <url>` и — только после получения URL — `git push -u origin main`. Без URL от пользователя push пропустить.
 4. **Регистрация в AgentDB** (только если init-скрипт пропустил её — нет python в PATH):

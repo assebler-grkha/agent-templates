@@ -94,26 +94,11 @@ else
 echo "== [2/6] Antigravity hook =="
 mkdir -p "$HOME/.gemini/config"
 HOOKS_FILE="$HOME/.gemini/config/hooks.json"
-"$PY" - "$HOOKS_FILE" "$HOOK_SCRIPT" <<'EOF'
-import json, sys
-hooks_file, hook_script = sys.argv[1], sys.argv[2]
-try:
-    with open(hooks_file, encoding="utf-8") as f:
-        hooks = json.load(f)
-except (FileNotFoundError, json.JSONDecodeError):
-    hooks = {}
-hooks["workspace-auto-init"] = {
-    "enabled": True,
-    "PreInvocation": [{
-        "type": "command",
-        "command": 'python "%s"' % hook_script,
-        "timeout": 20,
-    }],
-}
-with open(hooks_file, "w", encoding="utf-8") as f:
-    json.dump(hooks, f, ensure_ascii=False, indent=2)
-EOF
-echo "Hook -> $HOOKS_FILE"
+if "$PY" "$REPO_ROOT/scripts/merge-install-config.py" hooks "$HOOKS_FILE" "$HOOK_SCRIPT"; then
+  echo "Hook -> $HOOKS_FILE"
+else
+  warn "Настройки Antigravity сохранены. Хук не установлен."
+fi
 fi
 
 echo "== [3/6] OpenCode plugins =="
@@ -145,32 +130,11 @@ if [ -n "$PY" ]; then
 echo "== [5/6] OpenCode MCP (aislop+agentdb) =="
 mkdir -p "$HOME/.config/opencode"
 OC_JSON="$HOME/.config/opencode/opencode.json"
-"$PY" - "$OC_JSON" "$MCP_JS" "$AGENTDB_SERVER" <<'EOF'
-import json, os, sys
-oc_file, mcp_js, agentdb_server = sys.argv[1], sys.argv[2], sys.argv[3]
-try:
-    with open(oc_file, encoding="utf-8") as f:
-        oc = json.load(f)
-except (FileNotFoundError, json.JSONDecodeError):
-    oc = {}
-oc.setdefault("mcp", {})["aislop"] = {
-    "type": "local",
-    "command": ["node", mcp_js],
-    "enabled": True,
-    "timeout": 30000,
-}
-if os.path.isfile(agentdb_server):
-    oc["mcp"]["agentdb"] = {
-        "type": "local",
-        "command": ["python", agentdb_server],
-        "enabled": True,
-        "timeout": 30000,
-    }
-    print("MCP agentdb -> %s" % oc_file)
-with open(oc_file, "w", encoding="utf-8") as f:
-    json.dump(oc, f, ensure_ascii=False, indent=2)
-EOF
-echo "MCP aislop -> $OC_JSON"
+if "$PY" "$REPO_ROOT/scripts/merge-install-config.py" mcp "$OC_JSON" "$MCP_JS" "$AGENTDB_SERVER"; then
+  echo "MCP aislop -> $OC_JSON"
+else
+  warn "Настройки OpenCode сохранены. MCP не зарегистрированы."
+fi
 echo "Примечание: MCP codebase-memory-mcp внешний (ставится отдельно), бандл его не разворачивает."
 fi
 

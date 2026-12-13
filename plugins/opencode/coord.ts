@@ -69,7 +69,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         response = await send();
       } catch (error) {
         if (!start) throw error;
-        startDaemon ??= python("python", [join(coordHome, "tools", "coord", "cli.py"), "start"],
+        startDaemon ??= python(process.platform === "win32" ? "python" : "python3", [join(coordHome, "tools", "coord", "cli.py"), "start"],
           { windowsHide: true, timeout: 15_000 }).finally(() => { startDaemon = undefined; });
         await startDaemon;
         response = await send();
@@ -88,9 +88,20 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         const sessionID = openCodeID("ses", task.id);
         const session = await ctx.session.get({ sessionID }).catch(async () => {
           const parent = await ctx.session.get({ sessionID: task.requester });
+          let model = parent.model;
+          if (!model && parent.agent) {
+            model = (await ctx.agent.get({ agentID: parent.agent })).data.model;
+          }
+          if (!model) {
+            const messages = await ctx.session.context({ sessionID: parent.id });
+            const reply = [...messages].reverse().find((message) =>
+              message.type === "assistant" && (!parent.agent || message.agent === parent.agent));
+            if (reply?.type === "assistant") model = reply.model;
+          }
+          if (!model) throw new Error("Выберите модель в сессии, создавшей задачу Coord, и повторите запуск");
           try {
             return await ctx.session.create({
-              id: sessionID, title: marker(task), agent: task.role, model: parent.model,
+              id: sessionID, title: marker(task), agent: task.role, model,
               location: { directory: task.directory },
               permissions: [
                 { action: "external_directory", resource: "*", effect: "deny" },

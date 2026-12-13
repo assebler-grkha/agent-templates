@@ -330,71 +330,39 @@ if (Test-Path $RegisterScript) {
     }
 }
 
-# 6. Обязательная инициализация Git и подключение к Remote
-# Git может отсутствовать на машине: тогда секция пропускается целиком,
-# а хук PreInvocation напомнит агенту предложить установку (маркер ниже).
+# 6. Инициализация Git без изменения индекса и истории
 $GitCmd = Get-Command "git" -ErrorAction SilentlyContinue
 if (-not $GitCmd) {
-    Write-Host "  [!] Git не найден в PATH: шаги git init/commit/remote пропущены. Установите git и выполните их вручную." -ForegroundColor Yellow
+    Write-Warning "Git не найден: инициализация и подключение remote пропущены."
     Write-Output "AGENT_INIT_GIT_SKIPPED"
 } else {
-$GitDir = Join-Path $ResolvedTarget ".git"
-$targetPathStr = "$($ResolvedTarget.Path)"
-
-# Удаление случайных артефактов Windows перенаправления (nul, $null), ломающих Git
-$badFiles = @("nul", "`$null")
-foreach ($bf in $badFiles) {
-    $bfPath = "\\?\$targetPathStr\$bf"
-    if ([System.IO.File]::Exists($bfPath)) {
-        try { [System.IO.File]::Delete($bfPath) } catch {}
+    $targetPathStr = $ResolvedTarget.Path
+    $prevEAP = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $gitRoot = git -C $targetPathStr rev-parse --show-toplevel 2>$null
+        $hasRepository = $LASTEXITCODE -eq 0
+    } finally {
+        $ErrorActionPreference = $prevEAP
+    }
+    if (-not $hasRepository) {
+        if (Test-Path -LiteralPath (Join-Path $targetPathStr '.git')) { throw 'Не удалось определить существующий Git-репозиторий.' }
+        git -C $targetPathStr init -b main | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось инициализировать Git-репозиторий.' }
+        $gitRoot = $targetPathStr
+        Write-Host "  [+] Git репозиторий инициализирован" -ForegroundColor Green
+    }
+    if ($GitRemoteUrl) {
+        if ((Resolve-Path -LiteralPath $gitRoot).Path -ne $targetPathStr) { throw 'Подключайте remote из корня Git-репозитория.' }
+        $existingRemotes = git -C $targetPathStr remote
+        if ($existingRemotes -contains "origin") {
+            git -C $targetPathStr remote set-url origin $GitRemoteUrl
+        } else {
+            git -C $targetPathStr remote add origin $GitRemoteUrl
+        }
+        if ($LASTEXITCODE -ne 0) { throw 'Не удалось настроить origin.' }
+        Write-Host "  [+] Remote origin настроен" -ForegroundColor Green
     }
 }
-
-if (-not (Test-Path $GitDir)) {
-    Write-Host "  [*] Инициализация Git-репозитория..." -ForegroundColor Yellow
-    git -C "$targetPathStr" init -b main | Out-Null
-    git -C "$targetPathStr" add . | Out-Null
-    # Коммит не должен ронять весь скрипт при отсутствии identity/изменений
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    git -C "$targetPathStr" commit -m "chore: initial project scaffold, rules, and docs" 2>&1 | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "  [!] Git commit пропущен (проверьте user.name/user.email): файлы проиндексированы через 'git add'." -ForegroundColor Yellow
-    } else {
-        Write-Host "  [+] Git репозиторий инициализирован, создан первый коммит в ветке 'main'" -ForegroundColor Green
-    }
-    $ErrorActionPreference = $prevEAP
-} else {
-    # Чужой bare `git init` (ветка master, ноль коммитов): нормализуем в main,
-    # пока истории нет — переименовывать нечего и ломать нечего.
-    # rev-parse падает без коммитов — гасим terminating-ошибку ($ErrorActionPreference = "Stop").
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    git -C "$targetPathStr" rev-parse --verify HEAD 2>&1 | Out-Null
-    $needRename = ($LASTEXITCODE -ne 0)
-    $ErrorActionPreference = $prevEAP
-    if ($needRename) {
-        git -C "$targetPathStr" branch -M main 2>&1 | Out-Null
-    }
-    git -C "$targetPathStr" add . | Out-Null
-    $prevEAP = $ErrorActionPreference
-    $ErrorActionPreference = "SilentlyContinue"
-    git -C "$targetPathStr" commit -m "chore: update agent workspace templates and rules" -q | Out-Null
-    $ErrorActionPreference = $prevEAP
-}
-
-if ($GitRemoteUrl) {
-    Write-Host "  [*] Подключение к remote: $GitRemoteUrl" -ForegroundColor Yellow
-    $existingRemotes = git -C "$targetPathStr" remote
-    if ($existingRemotes -contains "origin") {
-        git -C "$targetPathStr" remote set-url origin $GitRemoteUrl
-    } else {
-        git -C "$targetPathStr" remote add origin $GitRemoteUrl
-    }
-    Write-Host "  [+] Remote 'origin' успешно настроен: $GitRemoteUrl" -ForegroundColor Green
-} else {
-    Write-Host "  [!] ВНИМАНИЕ: Git Remote URL не указан. Агент обязан запросить данные для подключения у пользователя." -ForegroundColor Yellow
-}
-} # end else (git present)
 
 Write-Host "==> Workspace '$ProjectName' полностью подготовлен к работе с агентами!" -ForegroundColor Green

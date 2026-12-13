@@ -8,7 +8,7 @@
 #   3. генерация файла правил (AGENTS.md / GEMINI.md / CLAUDE.md)
 #   4. файловая гигиена (.gitignore, .dockerignore, .env.example, README.md)
 #   5. регистрация домена проекта в AgentDB
-#   6. git init/commit/remote (с guard при отсутствии git + маркер
+#   6. git init/remote (с guard при отсутствии git + маркер
 #      AGENT_INIT_GIT_SKIPPED в stdout для хука PreInvocation)
 #
 # Без set -e: необязательный шаг предупреждает, но не роняет весь скрипт.
@@ -337,42 +337,31 @@ if [ -f "$REGISTER_SCRIPT" ]; then
     fi
 fi
 
-# 6. Обязательная инициализация Git и подключение к Remote
-# Git может отсутствовать на машине: тогда секция пропускается целиком,
-# а хук PreInvocation напомнит агенту предложить установку (маркер ниже).
+# 6. Инициализация Git без изменения индекса и истории
 if ! command -v git >/dev/null 2>&1; then
-    echo "  [!] Git не найден в PATH: шаги git init/commit/remote пропущены. Установите git и выполните их вручную."
+    echo "  [!] Git не найден: инициализация и подключение remote пропущены."
     printf 'AGENT_INIT_GIT_SKIPPED\n'
 else
-    if [ ! -d "$RESOLVED_TARGET/.git" ]; then
-        echo "  [*] Инициализация Git-репозитория..."
-        git -C "$RESOLVED_TARGET" init -b main >/dev/null
-        git -C "$RESOLVED_TARGET" add . >/dev/null
-        # Коммит не должен ронять весь скрипт при отсутствии identity/изменений
-        if git -C "$RESOLVED_TARGET" commit -m "chore: initial project scaffold, rules, and docs" >/dev/null 2>&1; then
-            echo "  [+] Git репозиторий инициализирован, создан первый коммит в ветке 'main'"
-        else
-            echo "  [!] Git commit пропущен (проверьте user.name/user.email): файлы проиндексированы через 'git add'."
+    if ! git_root="$(git -C "$RESOLVED_TARGET" rev-parse --show-toplevel 2>/dev/null)"; then
+        if [ -e "$RESOLVED_TARGET/.git" ]; then
+            echo "Не удалось определить существующий Git-репозиторий." >&2
+            exit 1
         fi
-    else
-        # Foreign bare `git init` (master branch, zero commits): normalize to
-        # main while there is no history to break.
-        git -C "$RESOLVED_TARGET" rev-parse --verify HEAD >/dev/null 2>&1 \
-            || git -C "$RESOLVED_TARGET" branch -M main >/dev/null 2>&1 || true
-        git -C "$RESOLVED_TARGET" add . >/dev/null
-        git -C "$RESOLVED_TARGET" commit -m "chore: update agent workspace templates and rules" -q >/dev/null 2>&1 || true
+        git -C "$RESOLVED_TARGET" init -b main >/dev/null || exit 1
+        git_root="$RESOLVED_TARGET"
+        echo "  [+] Git репозиторий инициализирован"
     fi
-
     if [ -n "$GIT_REMOTE_URL" ]; then
-        echo "  [*] Подключение к remote: $GIT_REMOTE_URL"
-        if git -C "$RESOLVED_TARGET" remote | grep -qx "origin"; then
-            git -C "$RESOLVED_TARGET" remote set-url origin "$GIT_REMOTE_URL"
-        else
-            git -C "$RESOLVED_TARGET" remote add origin "$GIT_REMOTE_URL"
+        if [ "$(cd "$git_root" && pwd -P)" != "$(cd "$RESOLVED_TARGET" && pwd -P)" ]; then
+            echo "Подключайте remote из корня Git-репозитория." >&2
+            exit 1
         fi
-        echo "  [+] Remote 'origin' успешно настроен: $GIT_REMOTE_URL"
-    else
-        echo "  [!] ВНИМАНИЕ: Git Remote URL не указан. Агент обязан запросить данные для подключения у пользователя."
+        if git -C "$RESOLVED_TARGET" remote | grep -qx "origin"; then
+            git -C "$RESOLVED_TARGET" remote set-url origin "$GIT_REMOTE_URL" || exit 1
+        else
+            git -C "$RESOLVED_TARGET" remote add origin "$GIT_REMOTE_URL" || exit 1
+        fi
+        echo "  [+] Remote origin настроен"
     fi
 fi
 

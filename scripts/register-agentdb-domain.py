@@ -5,6 +5,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
@@ -20,16 +21,20 @@ def _default_antigravity_db() -> str:
 
 
 def _default_opencode_db() -> str:
-    override = os.environ.get("OPENCODE_AGENTDB_PATH")
-    if override:
-        return override
-    return os.path.join(
-        os.path.expanduser("~"),
-        ".opencode-mcp",
-        "pathfinder-app",
-        ".agentdb",
-        "pathfinder.db",
+    for name in ("COORD_DB", "AGENTDB_PATH", "OPENCODE_AGENTDB_PATH"):
+        if override := os.environ.get(name):
+            return str(Path(override).expanduser())
+    bundle = Path.home() / ".agent-templates"
+    runtime = Path(os.environ.get("COORD_RUNTIME_DIR") or bundle / "coord")
+    configured = runtime / "db-path.txt"
+    if configured.is_file() and (
+        db := configured.read_text(encoding="utf-8-sig").strip()
+    ):
+        return db
+    legacy = (
+        Path.home() / ".opencode-mcp" / "pathfinder-app" / ".agentdb" / "pathfinder.db"
     )
+    return str(legacy if legacy.exists() else bundle / "agentdb" / "memory.db")
 
 
 ANTIGRAVITY_DIR = os.environ.get(
@@ -115,7 +120,7 @@ def register_project_domain(
         except sqlite3.Error as err:
             sys.stderr.write(f"[AgentDB Error] Ошибка agent_memory.db: {err}\n")
 
-    # 2. Запись в OpenCode pathfinder.db (без создания пустого файла как побочного эффекта)
+    # 2. Запись в существующую базу OpenCode.
     if os.path.exists(OPENCODE_DB):
         try:
             metadata_str = json.dumps(
@@ -136,7 +141,7 @@ def register_project_domain(
                 }
                 if "documents" not in tables:
                     sys.stderr.write(
-                        "[AgentDB Error] В pathfinder.db нет таблицы 'documents', пропуск.\n"
+                        "[AgentDB Error] В базе OpenCode нет таблицы 'documents', пропуск.\n"
                     )
                 else:
                     existing = c.execute(
@@ -154,11 +159,11 @@ def register_project_domain(
                         )
                     conn.commit()
                     print(
-                        f"[AgentDB/OpenCode] Домен '{project_name}' зарегистрирован в pathfinder.db (id: '{key}')."
+                        f"[AgentDB/OpenCode] Домен '{project_name}' зарегистрирован (id: '{key}')."
                     )
                     registered_any = True
         except sqlite3.Error as err:
-            sys.stderr.write(f"[AgentDB Error] Ошибка pathfinder.db: {err}\n")
+            sys.stderr.write(f"[AgentDB Error] Ошибка базы OpenCode: {err}\n")
 
     if not registered_any:
         sys.stderr.write("[WARN] Ни одна база данных AgentDB не найдена.\n")

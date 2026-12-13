@@ -1,4 +1,5 @@
 import type { Plugin, PluginModule } from "@opencode-ai/plugin";
+import type { Plugin as ServerPlugin } from "@opencode/plugin";
 import { existsSync, realpathSync } from "node:fs";
 import { join, basename, dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -113,7 +114,7 @@ function runInitScript(target: InitTarget, targetPath: string, projectName: stri
  * - OpenCode Desktop (Electron/Node.js runtime where Bun.$ is undefined)
  * - Session creation/update events
  */
-export const AutoInitPlugin: Plugin = async ({ directory }) => {
+function createInitializer() {
   const init = resolveInit();
   // Кэш проверенных директорий + guard от параллельных запусков
   const checked = new Set<string>();
@@ -169,6 +170,11 @@ export const AutoInitPlugin: Plugin = async ({ directory }) => {
     }
   }
 
+  return checkAndInit;
+}
+
+export const AutoInitPlugin: Plugin = async ({ directory }) => {
+  const checkAndInit = createInitializer();
   // 1. Initial check on plugin load for directory provided at startup
   await checkAndInit(directory);
 
@@ -186,8 +192,13 @@ export const AutoInitPlugin: Plugin = async ({ directory }) => {
   };
 };
 
-// v1 module form: `id` is shown in the OpenCode UI instead of the file path.
-// The named export is kept so older hosts can still load the legacy path.
-const AutoInitModule = { id: "auto-init", server: AutoInitPlugin } satisfies PluginModule;
+const v2AutoInit: Parameters<typeof ServerPlugin.define>[0] = {
+  id: "auto-init",
+  async setup(ctx) {
+    if ("directory" in ctx.location && typeof ctx.location.directory === "string") {
+      await createInitializer()(ctx.location.directory);
+    }
+  },
+};
 
-export default AutoInitModule;
+export default { ...v2AutoInit, server: AutoInitPlugin } satisfies PluginModule;

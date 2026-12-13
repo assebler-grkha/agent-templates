@@ -1,6 +1,7 @@
 param(
   [string]$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")),
   [string]$DbPath = "",
+  [string]$PythonExe = "python",
   [switch]$NoConfig,
   [switch]$NoOpen
 )
@@ -22,6 +23,13 @@ if ($absoluteDb -and $envDb -and $absoluteDb -ne $ExecutionContext.SessionState.
   throw 'The requested -DbPath conflicts with the database path set in the environment.'
 }
 
+function Get-DaemonFileDigest([string]$Path) {
+  $hash = [Security.Cryptography.SHA256]::Create()
+  $stream = [IO.File]::OpenRead($Path)
+  try { [Convert]::ToBase64String($hash.ComputeHash($stream)) }
+  finally { $stream.Dispose(); $hash.Dispose() }
+}
+
 if (Test-Path -LiteralPath $runtimeFile) {
   $runtime = Get-Content -Raw -LiteralPath $runtimeFile | ConvertFrom-Json
   $listener = Get-NetTCPConnection -LocalPort ([int]$runtime.port) -State Listen -ErrorAction SilentlyContinue
@@ -32,20 +40,20 @@ if (Test-Path -LiteralPath $runtimeFile) {
         (-not $legacy -and ($health.pid -ne $runtime.pid -or -not $health.workflow_protocol))) {
       throw 'The Coord runtime does not match the service on its port. Installation was stopped before replacing files.'
     }
-    $sourceJson = & python -B -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import coordd; print(json.dumps([coordd.WORKFLOW_PROTOCOL, str(coordd.resolve_db_path().resolve())]))' $sourceRuntime
+    $sourceJson = & $PythonExe -B -c 'import json, sys; sys.path.insert(0, sys.argv[1]); import coordd; print(json.dumps(dict(protocol=coordd.WORKFLOW_PROTOCOL, db=str(coordd.resolve_db_path().resolve()))))' $sourceRuntime
     if ($LASTEXITCODE -ne 0) { throw 'Could not read the Coord protocol from source' }
-    $sourceProtocol, $resolvedDb = $sourceJson | ConvertFrom-Json
-    $desiredDb = if ($absoluteDb) { $absoluteDb } else { $resolvedDb }
+    $sourceConfig = $sourceJson | ConvertFrom-Json
+    $desiredDb = if ($absoluteDb) { $absoluteDb } else { $sourceConfig.db }
     $daemonFilesChanged = $false
     foreach ($file in $daemonFiles) {
       $installedFile = Join-Path $coordRuntime $file
       if (-not (Test-Path -LiteralPath $installedFile) -or
-          (Get-FileHash -LiteralPath $installedFile).Hash -ne (Get-FileHash -LiteralPath (Join-Path $sourceRuntime $file)).Hash) {
+          (Get-DaemonFileDigest $installedFile) -ne (Get-DaemonFileDigest (Join-Path $sourceRuntime $file))) {
         $daemonFilesChanged = $true
         break
       }
     }
-    if ($health.workflow_protocol -ne [int]$sourceProtocol -or $daemonFilesChanged -or
+    if ($health.workflow_protocol -ne [int]$sourceConfig.protocol -or $daemonFilesChanged -or
         [IO.Path]::GetFullPath($runtime.db) -ne $desiredDb) {
       if ($NoOpen) { throw 'Run install-coord.ps1 without -NoOpen to replace the running Coord service.' }
       $running = Get-CimInstance Win32_Process -Filter ('ProcessId = ' + [int]$runtime.pid)
@@ -67,7 +75,7 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True) as db:
     ).fetchone()
     sys.exit(1 if workflow or legacy else 0)
 '@
-      $checkActive | & python -B - $runtime.db
+      $checkActive | & $PythonExe -B - $runtime.db
       if ($LASTEXITCODE -ne 0) { throw 'Could not establish that Coord is idle. Finish active tasks before installing the update.' }
       $process = Get-Process -Id $runtime.pid
       Stop-Process -InputObject $process
@@ -87,7 +95,7 @@ if ($DbPath) {
 }
 
 if (-not $NoOpen) {
-  & python (Join-Path $coordRuntime 'cli.py') start | Out-Null
+  & $PythonExe (Join-Path $coordRuntime 'cli.py') start | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Coord daemon failed to start' }
 }
 
