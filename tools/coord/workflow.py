@@ -13,6 +13,7 @@ from typing import Iterator
 import acceptance as verification
 import budgets
 import dashboard
+import decisions
 import scheduling
 from conflicts import declarations, inspect_conflicts, task_ids
 from core import Conflict, Forbidden, Invalid, NotFound, Store, iso_now, new_id, now_ts
@@ -389,6 +390,23 @@ class Workflow:
                 )
             verification.register_policy(db, task_id, data)
             return self.tasks_with_dependencies(db, task_id=task_id)[0]
+
+    def project_decision(self, data: dict) -> dict[str, object]:
+        action = data.get("action")
+        if action not in ("list", "record"):
+            raise Invalid("Decision action must be list or record")
+        connection = self.transaction if action == "record" else self.store._conn
+        with connection() as db:
+            actor, coordinator, _, project_directory = self.message_actor(db, data)
+            known_worker = db.execute(
+                "SELECT 1 FROM coord_budget_sessions WHERE session_id = ?",
+                (coordinator,),
+            ).fetchone()
+            if actor is not None or known_worker is not None:
+                raise Forbidden("Project decisions belong to the primary coordinator")
+            if action == "list":
+                return decisions.list_decisions(db, project_directory, data)
+            return decisions.record(db, project_directory, coordinator, data)
 
     def conflicts(self, data: dict) -> dict:
         ids = task_ids(data.get("task_ids"))
@@ -1158,6 +1176,7 @@ class Workflow:
             "workspace-remove": self.workspaces.remove,
             "context": self.context,
             "create": self.create,
+            "decision": self.project_decision,
             "conflicts": self.conflicts,
             "checkpoint": self.checkpoint,
             "stopped": self.stopped,
