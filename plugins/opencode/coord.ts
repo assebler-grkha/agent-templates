@@ -11,8 +11,10 @@ const roles = ["coord-builder", "coord-reviewer", "coord-tester", "coord-researc
 const python = promisify(execFile);
 
 type ToolContext = { sessionID: string; agent: string; messageID: string; id: string };
+type Checkpoint = { revision: number; progress: string; next_step: string; saved_at: string };
 type Task = { id: string; title: string; status: string; directory: string; role: string;
-  requester: string; session_id: string | null; brief: string; managed: number; revision: number };
+  coordinator: string; requester: string; session_id: string | null; brief: string; managed: number;
+  revision: number; session_generation?: number; checkpoint?: Checkpoint | null; revision_text?: string | null };
 type Notice = { id: string; task_id: string; recipient: string; text: string; from_address?: string };
 type Workspace = { id: string; directory: string; status: string };
 type RecoveryCandidate = { id: string; name: string; coordinator: string };
@@ -85,9 +87,14 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
 
     async function processTask(task: Task) {
       if (!task.session_id) {
-        const sessionID = openCodeID("ses", task.id);
-        const session = await ctx.session.get({ sessionID }).catch(async () => {
-          const parent = await ctx.session.get({ sessionID: task.requester });
+        const generation = task.session_generation ?? 1;
+        const sessionID = openCodeID("ses", generation === 1 ? task.id : `${task.id}:${generation}`);
+        const session = await ctx.session.get({ sessionID }).catch(async (error: unknown) => {
+          if (!missingSession(error)) throw error;
+          const parent = await ctx.session.get({ sessionID: task.requester }).catch((error: unknown) => {
+            if (task.requester === task.coordinator || !missingSession(error)) throw error;
+            return ctx.session.get({ sessionID: task.coordinator });
+          });
           let model = parent.model;
           if (!model && parent.agent) {
             model = (await ctx.agent.get({ agentID: parent.agent })).data.model;
@@ -118,7 +125,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         if (session.id !== sessionID || session.parentID || session.title !== marker(task)) {
           throw new Error("OpenCode returned a session that does not match the Coord task");
         }
-        await request("bind", { id: task.id, session: session.id });
+        await request("bind", { id: task.id, session: session.id, revision: task.revision });
         return;
       }
       const brief = JSON.parse(task.brief) as { description: string; context: string; rules: string; acceptance: string };
@@ -135,6 +142,13 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           `Ограничения:\n${brief.rules}`,
           `Критерии приёмки:\n${brief.acceptance}`,
           "Для переписки используй coord_send, coord_recipients и coord_inbox.",
+          ...(task.revision_text ? [`Запрошенная доработка:\n${task.revision_text}`] : []),
+          ...(task.checkpoint ? [
+            `Контрольная точка ревизии ${task.checkpoint.revision} от ${task.checkpoint.saved_at}:\n`
+            + `Выполнено:\n${task.checkpoint.progress}\nСледующий шаг:\n${task.checkpoint.next_step}\n`
+            + "Сверь сохранённый прогресс с файлами в рабочем каталоге и продолжи со следующего шага.",
+          ] : []),
+          `Сохраняй выполненное и следующий шаг через coord_checkpoint с id ${task.id} и revision ${task.revision}.`,
           `Передай результат через coord_report с id ${task.id} и revision ${task.revision}.`,
         ].join("\n\n"),
       });
@@ -188,7 +202,11 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         try {
           await processTask(task);
         } catch (error) {
-          await request("failed", { id: task.id, message: String(error) });
+          if (task.session_id && missingSession(error) && await sessionDeleted(task.session_id)) {
+            await request("session-ended", { session: task.session_id, deleted: true });
+          } else {
+            await request("failed", { id: task.id, revision: task.revision, message: String(error) });
+          }
         }
       }
       const { notifications } = await request<{ notifications: Notice[] }>("notifications");
@@ -263,7 +281,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       return candidates;
     }
 
-    async function coordinatorDeleted(sessionID: string) {
+    async function sessionDeleted(sessionID: string) {
       try {
         await ctx.session.get({ sessionID });
         return false;
@@ -306,7 +324,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           );
           const candidates = await recoveryCandidates(context);
           const owners = [...new Set(candidates.map((candidate) => candidate.coordinator))];
-          const checks = await Promise.allSettled(owners.map(coordinatorDeleted));
+          const checks = await Promise.allSettled(owners.map(sessionDeleted));
           const deleted = new Set(owners.filter((_, index) => {
             const check = checks[index];
             return check.status === "fulfilled" && check.value;
@@ -323,7 +341,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           const { owner_session } = args as { owner_session: string };
           const candidates = await recoveryCandidates(context);
           if (!candidates.some((candidate) => candidate.coordinator === owner_session) ||
-              !await coordinatorDeleted(owner_session)) {
+              !await sessionDeleted(owner_session)) {
             throw new Error("Координатор ещё существует или его пространства недоступны для восстановления в этом проекте.");
           }
           return tool("workspace-recover", { owner_session }, context);
@@ -344,7 +362,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         },
       });
       editor.add({
-        name: "list", description: "Посмотреть связанные задачи, зависимости и блокеры запуска, сессии, отчёты и рабочие места.",
+        name: "list", description: "Посмотреть связанные задачи, зависимости и блокеры запуска, сессии, отчёты рабочие места и последние контрольные точки.",
         options: toolOptions, input: input({}, []),
         execute: (_, context) => tool("list", {}, context),
       });
@@ -367,6 +385,12 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         execute: (args, context) => messageTool("inbox", args as object, context),
       });
       editor.add({
+        name: "checkpoint", description: "Сохранить выполненную работу и следующий шаг по текущей ревизии назначенной задачи. Задача остаётся в работе.",
+        options: toolOptions,
+        input: input({ id: string, revision, progress: string, next_step: string }, ["id", "revision", "progress", "next_step"]),
+        execute: (args, context) => tool("checkpoint", args as object, context),
+      });
+      editor.add({
         name: "report", description: "Сдать результат или передать блокер либо вопрос по назначенной задаче.",
         options: toolOptions,
         input: input({ id: string, revision, kind: { type: "string", enum: ["result", "blocked", "question"] }, text: string }, ["id", "revision", "kind", "text"]),
@@ -383,6 +407,19 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
             if (task?.session_id && task.status === "reported") {
               await ctx.session.wait({ sessionID: task.session_id }, { signal: context.signal })
                 .catch((error: unknown) => { if (!missingSession(error)) throw error; });
+            }
+          }
+          if (decision.action === "retry") {
+            const task = await taskFor(context.sessionID, decision.id);
+            if (task?.session_id && task.status === "failed" && decision.revision === task.revision &&
+                [task.requester, task.coordinator].includes(context.sessionID)) {
+              const session = await ctx.session.get({ sessionID: task.session_id }).catch(async (error: unknown) => {
+                if (!missingSession(error)) throw error;
+                await request("session-ended", { session: task.session_id, deleted: true });
+              });
+              if (session && sessionBusy(session.time)) {
+                throw new Error("Сессия ещё выполняется. Дождись завершения хода перед повтором.");
+              }
             }
           }
           return tool("decide", decision, context);
