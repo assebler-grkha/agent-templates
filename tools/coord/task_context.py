@@ -181,15 +181,20 @@ def assemble(
     ]
     if terms:
         decisions.extend(decision_sources(db, project_roots, terms))
+    rules = file_rules(Path(root), Path(directory))
+    return pack_context(rules, decisions + external, max_bytes)
+
+
+def pack_context(rules: list[Source], evidence: list[Source], max_bytes: int) -> dict:
+    """Reserve room for project rules and the first result of each source type."""
     front: dict[str, Source] = {}
     remaining = []
-    for source in decisions + external:
+    for source in evidence:
         if source.kind in front:
             remaining.append(source)
         else:
             front[source.kind] = source
     supplementary = list(front.values()) + remaining
-    rules = file_rules(Path(root), Path(directory))
 
     blocks = []
     sources = []
