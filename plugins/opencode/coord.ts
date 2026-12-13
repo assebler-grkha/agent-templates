@@ -300,6 +300,28 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
     await ctx.tool.transform((editor) => {
       editor.namespace({ name: "coord", description: "Делегирование задач основным агентам OpenCode" });
       editor.add({
+        name: "context",
+        description: "Собрать правила и связанные решения для цели в текущем Git-репозитории. Поле context можно передать в coord_create.",
+        options: toolOptions,
+        input: input({
+          goal: { type: "string", minLength: 1, maxLength: 2000 },
+          directory: string,
+          workspace_id: string,
+          max_bytes: { type: "integer", minimum: 256, maximum: 16000 },
+          evidence: {
+            type: "array", maxItems: 12,
+            description: "Результаты Arch Tree и Codebase Memory, полученные для выбранного checkout.",
+            items: input({
+              kind: { type: "string", enum: ["arch_tree", "codebase_memory"] },
+              project_root: string,
+              reference: { type: "string", minLength: 1, maxLength: 280 },
+              text: { type: "string", maxLength: 8000 },
+            }, ["kind", "project_root", "reference"]),
+          },
+        }, ["goal"]),
+        execute: (args, context) => tool("context", args as object, context),
+      });
+      editor.add({
         name: "create", description: "Поставить задачу в очередь. Укажите рабочую директорию или ID пространства Coord. Запуск после принятия всех задач из depends_on, если они заданы.",
         options: toolOptions,
         input: input({ role: { type: "string", enum: roles }, title: string, description: string,
