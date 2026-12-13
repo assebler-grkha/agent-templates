@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { promisify } from "node:util";
 
 const coordHome = join(homedir(), ".agent-templates");
@@ -122,6 +122,46 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       }
     }
 
+    // The daemon binding, never the currently selected agent name, identifies a worker.
+    const workers = new Map<string, string>();
+    const restoring = new Map<string, Promise<string | undefined>>();
+
+    async function assignedRole(sessionID: string) {
+      const { tasks } = await request<{ tasks: Task[] }>("list", { session: sessionID });
+      const task = tasks.find((row) => row.session_id === sessionID);
+      if (!task || !["start", "running"].includes(task.status) || !roles.includes(task.role)) {
+        workers.delete(sessionID);
+        return;
+      }
+      const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(5_000)]);
+      const session = await ctx.session.get({ sessionID }, { signal });
+      if (session.id !== sessionID || session.parentID || session.time.archived ||
+          !isAbsolute(task.directory) || !isAbsolute(session.location.directory) ||
+          relative(task.directory, session.location.directory) !== "") {
+        throw new Error("Сессия или каталог исполнителя не совпадает с назначением Coord.");
+      }
+      if (session.agent !== task.role) {
+        await ctx.session.switchAgent({ sessionID, agent: task.role }, { signal });
+        const updated = await ctx.session.get({ sessionID }, { signal });
+        if (updated.agent !== task.role) throw new Error(`OpenCode не восстановил роль ${task.role}.`);
+      }
+      return task.role;
+    }
+
+    function restoreRole(sessionID: string) {
+      const pending = restoring.get(sessionID);
+      if (pending) return pending;
+      const change = assignedRole(sessionID).finally(() => restoring.delete(sessionID));
+      restoring.set(sessionID, change);
+      return change;
+    }
+
+    function repairInBackground(sessionID: string) {
+      void restoreRole(sessionID).catch((error: unknown) => {
+        if (active) console.warn(`[Coord] Не удалось вернуть роль ${sessionID}: ${String(error)}`);
+      });
+    }
+
     async function processTask(task: Task) {
       const brief = JSON.parse(task.brief) as {
         description: string; context: string; rules: string; acceptance: string; model?: BudgetModel | null;
@@ -155,9 +195,13 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           throw new Error("OpenCode returned a session that does not match the Coord task");
         }
         await request("bind", { id: task.id, session: session.id, revision: task.revision });
+        workers.set(session.id, task.role);
         assignedSessions.add(session.id);
         await captureUsage(session.id, session);
         return;
+      }
+      if (await restoreRole(task.session_id) !== task.role) {
+        throw new Error("Сессия или каталог исполнителя не совпадает с назначением Coord.");
       }
       await ctx.session.prompt({
         sessionID: task.session_id,
@@ -245,6 +289,10 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
 
     async function reconcile() {
       const { tasks } = await request<{ tasks: Task[] }>("active");
+      workers.clear();
+      for (const task of tasks) {
+        if (task.session_id) workers.set(task.session_id, task.role);
+      }
       const checkExistence = Date.now() - reconciledAt >= 15_000;
       for (const task of tasks) {
         if (task.session_id) assignedSessions.add(task.session_id);
@@ -253,6 +301,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           // Check the assigned session separately so a missing descendant cannot release its parent's reservation.
           const session = await ctx.session.get({ sessionID: task.session_id });
           if (checkExistence) await captureUsage(task.session_id, session);
+          if (["start", "running"].includes(task.status) && session.agent !== task.role) repairInBackground(task.session_id);
         } catch (error) {
           if (missingSession(error)) {
             await request("budget-record", { session_id: task.session_id, unavailable: true });
@@ -294,6 +343,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       for (const notice of notifications) {
         const sender = notice.from_address === "coordinator" ? "координатор" : notice.from_address;
         try {
+          if (workers.has(notice.recipient)) await restoreRole(notice.recipient);
           await ctx.session.synthetic({
             sessionID: notice.recipient, id: openCodeID("msg", notice.id), delivery: "queue",
             resume: true,
@@ -319,11 +369,16 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       }).finally(() => { currentTick = undefined; });
     }
 
-    function tool(operation: string, input: object, context: ToolContext) {
-      if (context.agent !== "coord-coordinator" && !roles.includes(context.agent)) {
+    async function tool(operation: string, input: object, context: ToolContext) {
+      let agent = context.agent;
+      // An in-flight tool call may still carry the previous agent after a switch.
+      if (operation === "report" || operation === "checkpoint" || (operation === "list" && agent !== "coord-coordinator")) {
+        agent = (await restoreRole(context.sessionID)) ?? agent;
+      }
+      if (agent !== "coord-coordinator" && !roles.includes(agent)) {
         throw new Error("Работа Coord доступна назначенным primary-агентам Coord.");
       }
-      return request(operation, { ...input, session: context.sessionID, agent: context.agent,
+      return request(operation, { ...input, session: context.sessionID, agent,
         key: `${context.sessionID}:${context.messageID}:${context.id}` }, true)
         .then((result) => {
           schedule();
@@ -779,9 +834,14 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       try {
         for await (const event of ctx.event.subscribe({
           types: ["session.deleted", "session.execution.succeeded", "session.execution.failed",
-            "session.execution.interrupted"], signal: lifetime.signal,
+            "session.execution.interrupted", "session.agent.selected"], signal: lifetime.signal,
         })) {
           const sessionID = event.data.sessionID;
+          if (event.type === "session.agent.selected") {
+            const expected = workers.get(sessionID);
+            if (expected && expected !== event.data.agent) repairInBackground(sessionID);
+            continue;
+          }
           if (assignedSessions.has(sessionID)) {
             if (event.type === "session.deleted") {
               assignedSessions.delete(sessionID);
