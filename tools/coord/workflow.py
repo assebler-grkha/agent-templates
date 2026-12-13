@@ -60,6 +60,61 @@ class Workflow:
             is not None
         )
 
+    @staticmethod
+    def latest_checkpoint(db, task_id: str, revision: int | None = None) -> dict | None:
+        row = db.execute(
+            """SELECT revision, progress, next_step, saved_at
+               FROM coord_workflow_checkpoints WHERE task_id = ?
+               AND (? IS NULL OR revision = ?) ORDER BY rowid DESC LIMIT 1""",
+            (task_id, revision, revision),
+        ).fetchone()
+        return dict(row) if row else None
+
+    @staticmethod
+    def recovery(db, task_id: str) -> dict:
+        row = db.execute(
+            "SELECT * FROM coord_workflow_recovery WHERE task_id = ?", (task_id,)
+        ).fetchone()
+        return dict(row) if row else {}
+
+    def checkpoint(self, data: dict) -> dict:
+        with self.transaction() as db:
+            task = self.task(db, data["id"])
+            if task["session_id"] != data["session"] or task["role"] != data["agent"]:
+                raise Forbidden("Only the assigned primary session can checkpoint")
+            revision = data.get("revision")
+            if type(revision) is not int:
+                raise Invalid("An integer revision is required")
+            self.check_revision(task, revision)
+            if task["status"] != "running":
+                raise Conflict("Only a running task can be checkpointed")
+            fields = (data.get("key"), data.get("progress"), data.get("next_step"))
+            if not all(isinstance(value, str) and value.strip() for value in fields):
+                raise Invalid("Checkpoint progress and next step are required")
+            key, progress, next_step = (value.strip() for value in fields)
+            db.execute(
+                """INSERT INTO coord_workflow_checkpoints
+                   (task_id, request_key, revision, progress, next_step, saved_at)
+                   VALUES (?,?,?,?,?,?) ON CONFLICT (task_id, request_key) DO NOTHING""",
+                (task["id"], key, revision, progress, next_step, iso_now()),
+            )
+            point = dict(
+                db.execute(
+                    """SELECT revision, progress, next_step, saved_at
+                       FROM coord_workflow_checkpoints WHERE task_id = ? AND request_key = ?""",
+                    (task["id"], key),
+                ).fetchone()
+            )
+            if (point["revision"], point["progress"], point["next_step"]) != (
+                revision,
+                progress,
+                next_step,
+            ):
+                raise Conflict(
+                    "Checkpoint request was already saved with different data"
+                )
+            return {"id": task["id"], "checkpoint": point}
+
     def create(self, data: dict) -> dict:
         role = data.get("role")
         if role not in ROLES:
@@ -172,9 +227,17 @@ class Workflow:
             if not row:
                 return {"task": None}
             task = dict(row)
+            recovery = self.recovery(db, task["id"])
+            checkpoint_revision = recovery.get("checkpoint_revision")
+            if checkpoint_revision is not None:
+                task["checkpoint"] = self.latest_checkpoint(
+                    db, task["id"], checkpoint_revision
+                )
+            task["session_generation"] = recovery.get("session_generation", 1)
+            task["revision_text"] = recovery.get("revision_text")
             if task["status"] == "queued":
                 try:
-                    if task["managed"]:
+                    if task["managed"] and not recovery.get("replaced_session"):
                         prepare_worktree(self.worktrees, task)
                     if checkout(task["directory"]) != (
                         task["repository"],
@@ -200,9 +263,11 @@ class Workflow:
             )
             return {"task": task}
 
-    def bound(self, task_id: str, session: str) -> dict:
+    def bound(self, task_id: str, session: str, revision: int | None = None) -> dict:
         with self.transaction() as db:
             task = self.task(db, task_id)
+            if revision is not None:
+                self.check_revision(task, revision)
             if task["session_id"] == session:
                 return task
             if task["status"] != "creating":
@@ -211,6 +276,23 @@ class Workflow:
                 "UPDATE coord_workflow_tasks SET session_id = ?, status = 'start', error = NULL WHERE id = ?",
                 (session, task_id),
             )
+            previous = self.recovery(db, task_id).get("replaced_session")
+            if previous:
+                db.execute(
+                    "UPDATE coord_workflow_tasks SET requester = ? WHERE parent_id = ? AND requester = ?",
+                    (session, task_id, previous),
+                )
+                db.execute(
+                    """UPDATE coord_workflow_messages SET recipient = ?, retry_after = 0
+                       WHERE delivered = 0 AND recipient = ? AND task_id IN (
+                           SELECT id FROM coord_workflow_tasks WHERE parent_id = ? AND requester = ?
+                       )""",
+                    (session, previous, task_id, session),
+                )
+                db.execute(
+                    "UPDATE coord_workflow_recovery SET replaced_session = NULL WHERE task_id = ?",
+                    (task_id,),
+                )
             return self.task(db, task_id)
 
     @staticmethod
@@ -237,10 +319,12 @@ class Workflow:
             f"Ошибка запуска {task['id']}: {message}. Проверь сессию перед повтором.",
         )
 
-    def failed(self, task_id: str, message: str) -> dict:
+    def failed(self, task_id: str, message: str, revision: int | None = None) -> dict:
         with self.transaction() as db:
             task = self.task(db, task_id)
-            if task["status"] in {"creating", "running"}:
+            if (revision is None or revision == task["revision"]) and task[
+                "status"
+            ] in {"creating", "running"}:
                 self.fail(db, task, message)
             return self.task(db, task_id)
 
@@ -263,7 +347,13 @@ class Workflow:
             task = dict(row)
             if task["status"] not in {"start", "running", "stopping", "failed"}:
                 return {"task": task}
-            if deleted and not self.has_open_children(db, task["id"]):
+            if deleted and (
+                task["status"] == "stopping"
+                or (
+                    not self.latest_checkpoint(db, task["id"])
+                    and not self.has_open_children(db, task["id"])
+                )
+            ):
                 db.execute(
                     "UPDATE coord_workflow_tasks SET status = 'cancelled', error = ? WHERE id = ?",
                     ("The OpenCode session was deleted", task["id"]),
@@ -273,14 +363,20 @@ class Workflow:
                     task,
                     f"Сессия {task['id']} удалена. Задача закрыта, резерв освобождён.",
                 )
-            elif task["status"] in {"start", "running"}:
-                self.fail(
-                    db,
-                    task,
-                    "The OpenCode session was deleted"
-                    if deleted
-                    else "The OpenCode turn failed",
+            elif deleted:
+                db.execute(
+                    """INSERT INTO coord_workflow_recovery (task_id, session_generation, replaced_session)
+                       VALUES (?,2,?) ON CONFLICT (task_id) DO UPDATE SET
+                       session_generation = session_generation + 1, replaced_session = excluded.replaced_session""",
+                    (task["id"], session),
                 )
+                db.execute(
+                    "UPDATE coord_workflow_tasks SET session_id = NULL WHERE id = ?",
+                    (task["id"],),
+                )
+                self.fail(db, task, "The OpenCode session was deleted")
+            elif task["status"] in {"start", "running"}:
+                self.fail(db, task, "The OpenCode turn failed")
             return {"task": self.task(db, task["id"])}
 
     def stopped(self, data: dict) -> dict:
@@ -326,6 +422,31 @@ class Workflow:
             )
             return self.task(db, task["id"])
 
+    def retry(self, db, task: dict) -> dict:
+        target = "start" if task["session_id"] else "queued"
+        recovery = self.recovery(db, task["id"])
+        point = self.latest_checkpoint(db, task["id"], task["revision"])
+        checkpoint_revision = (
+            point["revision"] if point else recovery.get("checkpoint_revision")
+        )
+        db.execute(
+            """INSERT INTO coord_workflow_recovery (task_id, checkpoint_revision)
+               VALUES (?,?) ON CONFLICT (task_id) DO UPDATE SET
+               checkpoint_revision = excluded.checkpoint_revision""",
+            (task["id"], checkpoint_revision),
+        )
+        if recovery.get("revision_notice"):
+            db.execute(
+                "UPDATE coord_workflow_messages SET delivered = 1 WHERE id = ?",
+                (recovery["revision_notice"],),
+            )
+        db.execute(
+            """UPDATE coord_workflow_tasks SET status = ?, error = NULL,
+               revision = revision + 1, initial_sent = 0 WHERE id = ?""",
+            (target, task["id"]),
+        )
+        return self.task(db, task["id"])
+
     def decide(self, data: dict) -> dict:
         with self.transaction() as db:
             task = self.task(db, data["id"])
@@ -336,13 +457,7 @@ class Workflow:
             if action == "accept" and task["status"] == "accepted":
                 return task
             if action == "retry" and task["status"] == "failed":
-                target = "start" if task["session_id"] else "queued"
-                db.execute(
-                    """UPDATE coord_workflow_tasks SET status = ?, error = NULL,
-                       revision = revision + initial_sent, initial_sent = 0 WHERE id = ?""",
-                    (target, task["id"]),
-                )
-                return self.task(db, task["id"])
+                return self.retry(db, task)
             if action == "cancel" and task["status"] in {
                 "queued",
                 "start",
@@ -368,8 +483,17 @@ class Workflow:
                     (task["id"],),
                 )
             elif action == "revise":
-                if not data.get("text", "").strip():
+                revision_text = data.get("text", "").strip()
+                if not revision_text:
                     raise Invalid("Describe the revision")
+                notice = new_id("notice")
+                db.execute(
+                    """INSERT INTO coord_workflow_recovery (task_id, revision_text, revision_notice)
+                       VALUES (?,?,?) ON CONFLICT (task_id) DO UPDATE SET
+                       revision_text = excluded.revision_text, revision_notice = excluded.revision_notice,
+                       checkpoint_revision = NULL""",
+                    (task["id"], revision_text, notice),
+                )
                 db.execute(
                     "UPDATE coord_workflow_tasks SET status = 'running', report = NULL, revision = revision + 1 WHERE id = ?",
                     (task["id"],),
@@ -377,10 +501,10 @@ class Workflow:
                 db.execute(
                     "INSERT INTO coord_workflow_messages (id, task_id, recipient, text) VALUES (?,?,?,?)",
                     (
-                        new_id("notice"),
+                        notice,
                         task["id"],
                         task["session_id"],
-                        f"Доработка {task['id']} · revision {task['revision'] + 1}\n{data['text']}",
+                        f"Доработка {task['id']} · revision {task['revision'] + 1}\n{revision_text}",
                     ),
                 )
             else:
@@ -468,6 +592,7 @@ class Workflow:
             "workspace-recover": self.workspaces.recover,
             "workspace-remove": self.workspaces.remove,
             "create": self.create,
+            "checkpoint": self.checkpoint,
             "stopped": self.stopped,
             "report": self.report,
             "decide": self.decide,
@@ -479,9 +604,9 @@ class Workflow:
             case "dispatch":
                 return self.dispatch(data["origin"])
             case "bind":
-                return self.bound(data["id"], data["session"])
+                return self.bound(data["id"], data["session"], data.get("revision"))
             case "failed":
-                return self.failed(data["id"], data["message"])
+                return self.failed(data["id"], data["message"], data.get("revision"))
             case "started":
                 return self.started(data["id"], data["revision"])
             case "session-ended":
@@ -502,7 +627,15 @@ class Workflow:
                         "SELECT * FROM coord_workflow_tasks WHERE coordinator = ? OR requester = ? OR session_id = ? ORDER BY created_at",
                         (data["session"],) * 3,
                     )
-                    return {"tasks": [dict(row) for row in rows]}
+                    return {
+                        "tasks": [
+                            {
+                                **dict(row),
+                                "checkpoint": self.latest_checkpoint(db, row["id"]),
+                            }
+                            for row in rows
+                        ]
+                    }
                 case "notifications":
                     notices = db.execute(
                         """SELECT m.* FROM coord_workflow_messages m JOIN coord_workflow_tasks t ON t.id = m.task_id

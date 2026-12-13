@@ -110,6 +110,27 @@ CREATE TABLE IF NOT EXISTS coord_workflow_tasks (
 
 CREATE INDEX IF NOT EXISTS coord_workflow_directory ON coord_workflow_tasks(coordinator_directory, status);
 
+CREATE TABLE IF NOT EXISTS coord_workflow_checkpoints (
+    task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
+    request_key TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    progress TEXT NOT NULL,
+    next_step TEXT NOT NULL,
+    saved_at TEXT NOT NULL,
+    PRIMARY KEY (task_id, request_key)
+);
+
+CREATE INDEX IF NOT EXISTS coord_workflow_checkpoint_task ON coord_workflow_checkpoints(task_id);
+
+CREATE TABLE IF NOT EXISTS coord_workflow_recovery (
+    task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id),
+    session_generation INTEGER NOT NULL DEFAULT 1,
+    replaced_session TEXT,
+    checkpoint_revision INTEGER,
+    revision_text TEXT,
+    revision_notice TEXT
+);
+
 CREATE TABLE IF NOT EXISTS coord_workflow_messages (
     id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
