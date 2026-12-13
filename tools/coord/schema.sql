@@ -331,3 +331,52 @@ CREATE TABLE IF NOT EXISTS coord_budget_executions (
     finished INTEGER NOT NULL,
     PRIMARY KEY (session_id, started_at)
 );
+
+CREATE TABLE IF NOT EXISTS coord_workflow_activity (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    status TEXT,
+    previous_status TEXT,
+    revision INTEGER NOT NULL,
+    reference INTEGER,
+    created_at TEXT NOT NULL DEFAULT (STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS coord_workflow_activity_task
+    ON coord_workflow_activity(task_id, kind, reference);
+
+CREATE TRIGGER IF NOT EXISTS coord_workflow_activity_create
+AFTER INSERT ON coord_workflow_tasks
+BEGIN
+    INSERT INTO coord_workflow_activity (task_id, kind, status, revision)
+    VALUES (NEW.id, 'created', NEW.status, NEW.revision);
+END;
+
+CREATE TRIGGER IF NOT EXISTS coord_workflow_activity_status
+AFTER UPDATE OF status, revision ON coord_workflow_tasks
+WHEN OLD.status <> NEW.status OR OLD.revision <> NEW.revision
+BEGIN
+    INSERT INTO coord_workflow_activity (task_id, kind, status, previous_status, revision)
+    VALUES (NEW.id, CASE
+        WHEN NEW.status = 'accepted' THEN 'accepted'
+        WHEN NEW.status = 'cancelled' THEN 'cancelled'
+        WHEN NEW.revision > OLD.revision AND OLD.status = 'failed' THEN 'retried'
+        WHEN NEW.revision > OLD.revision AND NEW.status = 'running' THEN 'revised'
+        ELSE 'status'
+    END, NEW.status, OLD.status, NEW.revision);
+END;
+
+CREATE TRIGGER IF NOT EXISTS coord_workflow_activity_checkpoint
+AFTER INSERT ON coord_workflow_checkpoints
+BEGIN
+    INSERT INTO coord_workflow_activity (task_id, kind, revision, reference)
+    VALUES (NEW.task_id, 'checkpoint', NEW.revision, NEW.rowid);
+END;
+
+CREATE TRIGGER IF NOT EXISTS coord_workflow_activity_acceptance
+AFTER INSERT ON coord_workflow_acceptance_results
+BEGIN
+    INSERT INTO coord_workflow_activity (task_id, kind, revision, reference)
+    VALUES (NEW.task_id, 'acceptance_check', NEW.revision, NEW.rowid);
+END;
