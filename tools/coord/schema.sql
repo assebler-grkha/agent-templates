@@ -281,3 +281,36 @@ CREATE INDEX IF NOT EXISTS idx_coord_deliveries_agent ON coord_deliveries(agent_
 CREATE INDEX IF NOT EXISTS idx_coord_events_workspace_seq ON coord_events(workspace, seq);
 CREATE INDEX IF NOT EXISTS idx_coord_approvals_workspace ON coord_approvals(workspace, status);
 CREATE INDEX IF NOT EXISTS idx_coord_locks_expires ON coord_locks(expires_at);
+
+CREATE TABLE IF NOT EXISTS coord_budget_limits (
+    coordinator TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    tokens INTEGER,
+    cost_usd REAL,
+    active_ms INTEGER,
+    PRIMARY KEY (coordinator, origin)
+);
+
+CREATE TABLE IF NOT EXISTS coord_budget_sessions (
+    session_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
+    sampled_at INTEGER,
+    unavailable INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0,
+    model TEXT,
+    mixed_model INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS coord_budget_task ON coord_budget_sessions(task_id);
+
+CREATE TABLE IF NOT EXISTS coord_budget_executions (
+    session_id TEXT NOT NULL REFERENCES coord_budget_sessions(session_id),
+    started_at INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    finished INTEGER NOT NULL,
+    PRIMARY KEY (session_id, started_at)
+);
