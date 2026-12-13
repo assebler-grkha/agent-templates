@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Iterator
 
 import acceptance as verification
+import scheduling
 from conflicts import declarations, inspect_conflicts, task_ids
 from core import Conflict, Forbidden, Invalid, NotFound, Store, iso_now, new_id, now_ts
 from integration_queue import integration
@@ -303,6 +304,12 @@ class Workflow:
             if parent and parent["role"] == role:
                 raise Invalid("Delegate to a different Coord role")
             coordinator = parent["coordinator"] if parent else requester
+            coord_dir = (
+                parent["coordinator_directory"] if parent else canonical(data["origin"])
+            )
+            scheduling.validate_depth(
+                db, coordinator, coord_dir, parent["id"] if parent else None
+            )
             directory, repository, git_dir, branch, workspace_id = workspace_for_task(
                 db, data, coordinator
             )
@@ -329,9 +336,6 @@ class Workflow:
                     raise Conflict(
                         f"Checkout or branch is reserved by {active[0]['id']}. Choose a separate worktree."
                     )
-            coord_dir = (
-                parent["coordinator_directory"] if parent else canonical(data["origin"])
-            )
             brief = json.dumps(
                 {
                     **{
@@ -406,17 +410,7 @@ class Workflow:
 
     def dispatch(self, origin: str) -> dict:
         with self.transaction() as db:
-            row = db.execute(
-                """SELECT t.* FROM coord_workflow_tasks t WHERE t.coordinator_directory = ? AND
-                   (t.status IN ('queued', 'creating', 'start') OR (t.status = 'running' AND t.initial_sent = 0))
-                   AND NOT EXISTS (
-                       SELECT 1 FROM coord_workflow_dependencies d
-                       JOIN coord_workflow_tasks prerequisite ON prerequisite.id = d.dependency_id
-                       WHERE d.task_id = t.id AND prerequisite.status <> 'accepted'
-                   )
-                   ORDER BY CASE t.status WHEN 'queued' THEN 1 ELSE 0 END, t.rowid LIMIT 1""",
-                (canonical(origin),),
-            ).fetchone()
+            row = scheduling.next_task(db, canonical(origin))
             if not row:
                 return {"task": None}
             task = verification.attach(db, dict(row))
@@ -428,9 +422,14 @@ class Workflow:
                 )
             task["session_generation"] = recovery.get("session_generation", 1)
             task["revision_text"] = recovery.get("revision_text")
-            if task["status"] == "queued":
+            waiting = scheduling.awaiting_admission(db, row)
+            if waiting:
                 try:
-                    if task["managed"] and not recovery.get("replaced_session"):
+                    if (
+                        task["status"] == "queued"
+                        and task["managed"]
+                        and not recovery.get("replaced_session")
+                    ):
                         prepare_worktree(self.worktrees, task)
                     if checkout(task["directory"]) != (
                         task["repository"],
@@ -443,6 +442,8 @@ class Workflow:
                 except (Conflict, subprocess.TimeoutExpired) as error:
                     self.fail(db, task, str(error))
                     return {"task": None}
+                scheduling.admit(db, row)
+            if task["status"] == "queued":
                 db.execute(
                     "UPDATE coord_workflow_tasks SET status = 'creating' WHERE id = ?",
                     (task["id"],),
@@ -854,7 +855,10 @@ class Workflow:
             elif deleted:
                 self.detach_session(db, task)
                 self.fail(db, task, "The OpenCode session was deleted")
-            elif task["status"] in {"start", "running"}:
+            elif task["status"] in {
+                "start",
+                "running",
+            } and not scheduling.awaiting_admission(db, task):
                 self.fail(db, task, "The OpenCode turn failed")
             return {"task": self.task(db, task["id"])}
 
@@ -922,6 +926,7 @@ class Workflow:
 
     def retry(self, db, task: dict) -> dict:
         target = "start" if task["session_id"] else "queued"
+        scheduling.await_slot(db, task["id"], target == "start")
         recovery = self.recovery(db, task["id"])
         point = self.latest_checkpoint(db, task["id"], task["revision"])
         checkpoint_revision = (
@@ -1006,7 +1011,17 @@ class Workflow:
 
     @staticmethod
     def revise(db, task: dict, revision_text: str) -> None:
-        notice = new_id("notice")
+        policy = scheduling.rule(db, task["coordinator"], task["coordinator_directory"])
+        queue_revision = (
+            task["status"] == "reported"
+            and policy
+            and (
+                policy["paused"]
+                or policy["max_parallel"] is not None
+                or policy["max_depth"] is not None
+            )
+        )
+        notice = None if queue_revision else new_id("notice")
         db.execute(
             """INSERT INTO coord_workflow_recovery (task_id, revision_text, revision_notice)
                VALUES (?,?,?) ON CONFLICT (task_id) DO UPDATE SET
@@ -1014,6 +1029,14 @@ class Workflow:
                checkpoint_revision = NULL""",
             (task["id"], revision_text, notice),
         )
+        if queue_revision:
+            scheduling.await_slot(db, task["id"], True)
+            db.execute(
+                """UPDATE coord_workflow_tasks SET status = 'start', report = NULL,
+                   initial_sent = 0, revision = revision + 1 WHERE id = ?""",
+                (task["id"],),
+            )
+            return
         db.execute(
             "UPDATE coord_workflow_tasks SET status = 'running', report = NULL, revision = revision + 1 WHERE id = ?",
             (task["id"],),
@@ -1104,6 +1127,9 @@ class Workflow:
     def handle(self, operation: str, data: dict) -> dict:
         if operation == "integration":
             return integration(self.workspaces, data)
+        if operation == "schedule":
+            with self.transaction() as db:
+                return scheduling.command(db, data)
         handlers = {
             "handoff": self.request_handoff,
             "workspace-create": self.workspaces.create,
@@ -1163,6 +1189,11 @@ class Workflow:
                            WHERE t.coordinator_directory = ? AND m.delivered = 0 AND m.retry_after <= ?
                            AND NOT EXISTS (SELECT 1 FROM coord_pending_handoffs h WHERE h.session_id = m.recipient)
                            AND NOT EXISTS (SELECT 1 FROM coord_workflow_recovery r WHERE r.replaced_session = m.recipient)
+                            AND NOT EXISTS (
+                                SELECT 1 FROM coord_workflow_tasks worker
+                                JOIN coord_task_scheduling s ON s.task_id = worker.id
+                                WHERE worker.session_id = m.recipient AND s.awaiting_slot = 1
+                            )
                            ORDER BY m.rowid LIMIT 20""",
                         (origin, now_ts()),
                     )

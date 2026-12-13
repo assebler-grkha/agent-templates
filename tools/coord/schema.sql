@@ -281,3 +281,20 @@ CREATE INDEX IF NOT EXISTS idx_coord_deliveries_agent ON coord_deliveries(agent_
 CREATE INDEX IF NOT EXISTS idx_coord_events_workspace_seq ON coord_events(workspace, seq);
 CREATE INDEX IF NOT EXISTS idx_coord_approvals_workspace ON coord_approvals(workspace, status);
 CREATE INDEX IF NOT EXISTS idx_coord_locks_expires ON coord_locks(expires_at);
+
+CREATE TABLE IF NOT EXISTS coord_scheduling_policies (
+    coordinator TEXT NOT NULL,
+    coordinator_directory TEXT NOT NULL,
+    max_parallel INTEGER CHECK (max_parallel >= 1),
+    max_depth INTEGER CHECK (max_depth >= 0),
+    paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+    PRIMARY KEY (coordinator, coordinator_directory)
+);
+
+CREATE TABLE IF NOT EXISTS coord_task_scheduling (
+    task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id) ON DELETE CASCADE,
+    priority INTEGER NOT NULL DEFAULT 0 CHECK (priority BETWEEN -10 AND 10),
+    paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+    awaiting_slot INTEGER NOT NULL DEFAULT 0 CHECK (awaiting_slot IN (0, 1)),
+    bypasses INTEGER NOT NULL DEFAULT 0 CHECK (bypasses >= 0)
+);
