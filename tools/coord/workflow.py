@@ -296,6 +296,7 @@ class Workflow:
         ):
             raise Invalid("Title, description and acceptance criteria are required")
         writable = ROLES[role]
+        model = budgets.model_ref(data.get("model"))
         mode = data.get("worktree", False)
         lesson_ids = (
             experience.selection(data["experience_ids"])
@@ -311,7 +312,8 @@ class Workflow:
                 (data["key"],),
             ).fetchone()
             if existing:
-                snapshots = json.loads(existing["brief"]).get("experience")
+                previous = json.loads(existing["brief"])
+                snapshots = previous.get("experience")
                 if existing["requester"] != data["session"]:
                     raise Forbidden("Task request belongs to another session")
                 if snapshots is not None and (
@@ -321,6 +323,8 @@ class Workflow:
                     raise Forbidden(
                         "Experience selection belongs to another project or role"
                     )
+                if previous.get("model") != model:
+                    raise Conflict("Task request already uses a different model")
                 original_ids = (
                     None if snapshots is None else [entry["id"] for entry in snapshots]
                 )
@@ -383,11 +387,7 @@ class Workflow:
                     },
                     **declarations(data),
                     **selected_experience,
-                    **(
-                        {"model": budgets.model_ref(data["model"])}
-                        if "model" in data
-                        else {}
-                    ),
+                    **({"model": model} if model else {}),
                 },
                 ensure_ascii=False,
             )

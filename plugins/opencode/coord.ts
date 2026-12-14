@@ -21,7 +21,7 @@ type Task = { id: string; title: string; status: string; directory: string; role
 type Notice = { id: string; task_id: string; recipient: string; text: string; from_address?: string };
 type Workspace = { id: string; directory: string; status: string };
 type RecoveryCandidate = { id: string; name: string; coordinator: string };
-type BudgetModel = { provider_id: string; id: string };
+type TaskModel = { provider_id: string; id: string; variant?: string };
 
 function openCodeID(prefix: "ses" | "msg", key: string) {
   return `${prefix}_${createHash("sha256").update(key).digest("hex").slice(0, 26)}`;
@@ -164,7 +164,7 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
 
     async function processTask(task: Task) {
       const brief = JSON.parse(task.brief) as {
-        description: string; context: string; rules: string; acceptance: string; model?: BudgetModel | null;
+        description: string; context: string; rules: string; acceptance: string; model?: TaskModel | null;
         experience?: { id: string; lesson: string }[];
         work_areas?: string[]; contracts?: { name: string; role: "producer" | "consumer"; version: string; path: string }[];
       };
@@ -174,7 +174,6 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         const session = await ctx.session.get({ sessionID }).catch(async (error: unknown) => {
           if (!missingSession(error)) throw error;
           const model = await taskModel(task, brief.model);
-          if (!model) throw new Error("Выберите модель в сессии, создавшей задачу Coord, и повторите запуск");
           try {
             return await ctx.session.create({
               id: sessionID, title: marker(task), agent: task.role, model,
@@ -250,26 +249,35 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       });
     }
 
-    async function taskModel(task: Task, requested?: BudgetModel | null) {
-      if (requested) {
-        const { data } = await ctx.model.list({ location: { directory: task.directory } });
-        const selected = data.find((model) => model.providerID === requested.provider_id && model.id === requested.id);
-        if (!selected) throw new Error(`Модель ${requested.provider_id}/${requested.id} недоступна.`);
-        return { id: selected.id, providerID: selected.providerID };
+    async function inheritedModel(task: Task) {
+      // A global *-free default can be persisted on the calling session.
+      // Only a task or its target role can opt into that model explicitly.
+      const inheritable = (id: string) => !/(?:^|[-:/])free$/i.test(id);
+      for (const sessionID of new Set([task.requester, task.coordinator])) {
+        const session = await ctx.session.get({ sessionID }).catch((error: unknown) => {
+          if (!missingSession(error)) throw error;
+          return undefined;
+        });
+        if (session?.model && inheritable(session.model.id)) return session.model;
       }
-      const parent = await ctx.session.get({ sessionID: task.requester }).catch((error: unknown) => {
-        if (task.requester === task.coordinator || !missingSession(error)) throw error;
-        return ctx.session.get({ sessionID: task.coordinator });
-      });
-      if (parent.model) return parent.model;
-      if (parent.agent) {
-        const model = (await ctx.agent.get({ agentID: parent.agent })).data.model;
-        if (model) return model;
+      const { data } = await ctx.agent.get({ agentID: "coord-coordinator" });
+      if (data.model && inheritable(data.model.id)) return data.model;
+      throw new Error("Задайте модель роли или координатора. Автоматический выбор бесплатной модели отключён.");
+    }
+
+    async function taskModel(task: Task, requested?: TaskModel | null) {
+      const location = { directory: task.directory };
+      const model = requested
+        ? { providerID: requested.provider_id, id: requested.id, variant: requested.variant }
+        : (await ctx.agent.get({ agentID: task.role })).data.model ?? await inheritedModel(task);
+      const { data } = await ctx.model.list({ location });
+      const selected = data.find((item) => item.providerID === model.providerID && item.id === model.id);
+      const name = `${model.providerID}/${model.id}`;
+      if (!selected?.enabled) throw new Error(`Модель ${name} недоступна для ${task.role}.`);
+      if (model.variant && model.variant !== "default" && !selected.variants.some((item) => item.id === model.variant)) {
+        throw new Error(`Вариант ${name}#${model.variant} недоступен для ${task.role}.`);
       }
-      const messages = await ctx.session.context({ sessionID: parent.id });
-      const reply = [...messages].reverse().find((message) =>
-        message.type === "assistant" && (!parent.agent || message.agent === parent.agent));
-      return reply?.type === "assistant" ? reply.model : undefined;
+      return model;
     }
 
     async function stopSessionTree(sessionID: string, signal: AbortSignal) {
@@ -506,8 +514,8 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         input: input({ role: { type: "string", enum: roles }, title: string, description: string,
           context: string, rules: string, acceptance: string, directory: string, workspace_id: string,
           worktree: { type: "boolean" }, base: string,
-          model: { ...input({ provider_id: string, id: string }, ["provider_id", "id"]),
-            description: "Явный выбор модели для этой задачи. Без поля наследуется модель вызывающей сессии." },
+          model: { ...input({ provider_id: string, id: string, variant: string }, ["provider_id", "id"]),
+            description: "Явная модель задачи и необязательный вариант рассуждений. Без model используется профиль исполнителя, затем сессия автора и координатор." },
           depends_on: { type: "array", items: { type: "string", minLength: 1 }, uniqueItems: true,
             description: "ID существующих задач того же координатора в том же Git-репозитории." },
           experience_ids: { type: "array", items: { type: "string", minLength: 1, maxLength: 160 },

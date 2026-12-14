@@ -50,20 +50,19 @@ def counter(value: object, field: str, *, fractional: bool = False) -> int | flo
     return value
 
 
-def model_ref(value: object, *, observed: bool = False) -> dict[str, str] | None:
+def model_ref(value: object) -> dict[str, str] | None:
     if value is None:
         return None
     fields = {"provider_id", "id"}
-    optional = {"variant"} if observed else set()
     if (
         not isinstance(value, dict)
-        or not fields <= value.keys() <= fields | optional
+        or not fields <= value.keys() <= fields | {"variant"}
         or any(
             not isinstance(part, str) or not part.strip() or len(part) > 256
             for part in value.values()
         )
     ):
-        raise Invalid("Model requires provider_id and id")
+        raise Invalid("Model requires provider_id, id and an optional variant")
     return value
 
 
@@ -112,7 +111,7 @@ def record(db: sqlite3.Connection, origin: str, sample: dict) -> bool:
         )
         return True
     at = counter(sample.get("sampled_at"), "sampled_at")
-    model = model_ref(sample.get("model"), observed=True)
+    model = model_ref(sample.get("model"))
     encoded_model = json.dumps(model, sort_keys=True) if model else None
     counters = [counter(sample.get(field), field) for field in TOKEN_FIELDS]
     cost = counter(sample.get("cost_usd"), "cost_usd", fractional=True)
