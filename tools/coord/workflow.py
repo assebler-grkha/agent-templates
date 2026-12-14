@@ -1161,6 +1161,21 @@ class Workflow:
             )
             return self.task(db, task_id)
 
+    def desktop(self, data: dict[str, object]) -> dashboard.DesktopActivity:
+        view = data.get("view")
+        if not isinstance(view, str) or view not in dashboard.DESKTOP_VIEWS:
+            raise Invalid("Unknown Coord Desktop view")
+        directory = message_string(data.get("origin"), 8192, "Directory")
+        if "\0" in directory or not Path(directory).is_absolute():
+            raise Invalid("Session directory must be an absolute path")
+        try:
+            origin = canonical(directory)
+        except (OSError, RuntimeError) as error:
+            raise Invalid("Invalid session directory") from error
+        session = message_string(data.get("session"), 128, "Session")
+        task = message_string(data["task"], 128, "Task") if "task" in data else None
+        return dashboard.desktop(self.store, view, origin, session, task)
+
     def activity(self, project: str | None, selected: str | None) -> dict:
         if project:
             project = canonical(project)
@@ -1216,6 +1231,7 @@ class Workflow:
                             task["blocked_by"] = "budget"
                 return status
         handlers = {
+            "desktop": self.desktop,
             "handoff": self.request_handoff,
             "workspace-create": self.workspaces.create,
             "workspace-list": self.workspaces.list,

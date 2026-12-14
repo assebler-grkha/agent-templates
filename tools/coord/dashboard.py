@@ -1,4 +1,4 @@
-"""Read-only views for the private Coord panel."""
+"""Read-only views for the Coord panel and OpenCode Desktop."""
 
 from __future__ import annotations
 
@@ -11,11 +11,12 @@ from typing import TypedDict
 import budgets
 import experience
 import scheduling
-from core import Store
+from core import Forbidden, Store
 from worktrees import canonical
 
 ROW_LIMIT = 100
 LINK_LIMIT = 20
+TASK_DETAIL_LIMIT = 8_192
 VIEWS = frozenset(
     {
         "team",
@@ -29,6 +30,10 @@ VIEWS = frozenset(
         "experience",
     }
 )
+DESKTOP_VIEWS = (VIEWS - {"team"}) | {"tasks"}
+
+TASK_SCOPE = """(:project IS NULL OR t.coordinator_directory = :project)
+    AND (:coordinator IS NULL OR t.coordinator = :coordinator)"""
 
 PROJECTS_SQL = """
     SELECT coordinator_directory AS project FROM coord_workflow_tasks
@@ -59,28 +64,39 @@ TASK_ORDER = """
          ELSE 1 END, t.created_at DESC, t.rowid DESC
 """
 
-TEAM_SQL = """
+DESKTOP_TASK_SQL = f"""
+    SELECT t.id, SUBSTR(t.title, 1, 512) AS title, t.role, t.status, t.session_id,
+           t.directory, t.branch, t.revision, t.coordinator, p.id AS parent_id,
+           CASE WHEN t.id = :task THEN SUBSTR(t.report, 1, :detail_limit) END AS report,
+           CASE WHEN t.id = :task THEN SUBSTR(t.error, 1, :detail_limit) END AS error
+    FROM coord_workflow_tasks t
+    LEFT JOIN coord_workflow_tasks p ON p.id = t.parent_id AND p.coordinator = t.coordinator
+        AND p.coordinator_directory = t.coordinator_directory
+    WHERE {TASK_SCOPE}
+"""
+
+TEAM_SQL = f"""
     SELECT t.id, t.id AS task_id, SUBSTR(t.title, 1, 512) AS task_title,
            t.coordinator_directory AS project, t.role, t.status, t.session_id,
            t.branch, t.directory, t.revision
     FROM coord_workflow_tasks t
-    WHERE (:project IS NULL OR t.coordinator_directory = :project)
+    WHERE {TASK_SCOPE}
 """
 
-RESOURCE_SQL = """
+RESOURCE_SQL = f"""
     SELECT t.id, SUBSTR(t.title, 1, 512) AS title, t.role, t.status, t.session_id,
            t.coordinator_directory AS project
     FROM coord_workflow_tasks t
-    WHERE (:project IS NULL OR t.coordinator_directory = :project)
+    WHERE {TASK_SCOPE}
 """
 
-GRAPH_SQL = """
+GRAPH_SQL = f"""
     SELECT t.id, SUBSTR(t.title, 1, 512) AS title, t.coordinator_directory AS project,
            t.role, t.status, p.id AS parent_id
     FROM coord_workflow_tasks t
     LEFT JOIN coord_workflow_tasks p ON p.id = t.parent_id AND p.coordinator = t.coordinator
         AND (:project IS NULL OR p.coordinator_directory = :project)
-    WHERE (:project IS NULL OR t.coordinator_directory = :project)
+    WHERE {TASK_SCOPE}
 """
 
 GRAPH_LINKS = {
@@ -101,18 +117,19 @@ WORKSPACE_SQL = f"""
     SELECT id, SUBSTR(name, 1, 512) AS name, coordinator_directory AS project,
            status, directory, branch, base, created_at, 'worktree' AS kind
     FROM coord_workspaces WHERE (:project IS NULL OR coordinator_directory = :project)
+        AND (:coordinator IS NULL OR coordinator = :coordinator)
     UNION ALL
     SELECT 'task:' || id, SUBSTR(title, 1, 512), coordinator_directory, status,
            directory, branch, base, created_at, 'task'
-    FROM coord_workflow_tasks WHERE managed = 1 AND workspace_id IS NULL
-        AND (:project IS NULL OR coordinator_directory = :project)
+    FROM coord_workflow_tasks t WHERE managed = 1 AND workspace_id IS NULL
+        AND {TASK_SCOPE}
     UNION ALL
     SELECT 'original:' || project, NULL, project, 'original', project,
            NULL, NULL, NULL, 'original'
     FROM ({PROJECTS_SQL}) WHERE (:project IS NULL OR project = :project)
 """
 
-MESSAGES_SQL = """
+MESSAGES_SQL = f"""
     SELECT m.id, t.id AS task_id, SUBSTR(t.title, 1, 512) AS task_title,
            t.coordinator_directory AS project, m.from_address, m.to_address,
            CASE WHEN m.from_address = 'coordinator' THEN 'coord-coordinator'
@@ -129,17 +146,17 @@ MESSAGES_SQL = """
     LEFT JOIN coord_workflow_tasks recipient ON recipient.id = m.to_address
         AND recipient.coordinator = t.coordinator AND recipient.git_dir = t.git_dir
         AND recipient.coordinator_directory = t.coordinator_directory
-    WHERE (:project IS NULL OR t.coordinator_directory = :project)
+    WHERE {TASK_SCOPE}
         AND (m.from_address = 'coordinator' OR sender.id IS NOT NULL)
         AND (m.to_address = t.id OR (m.to_address = 'coordinator' AND m.from_address = t.id))
 """
 
-TIMELINE_SQL = """
+TIMELINE_SQL = f"""
     WITH scoped AS (
         SELECT t.id, t.coordinator, t.coordinator_directory, t.status, t.revision,
                SUBSTR(t.title, 1, 512) AS task_title, t.created_at
         FROM coord_workflow_tasks t
-        WHERE (:project IS NULL OR t.coordinator_directory = :project)
+        WHERE {TASK_SCOPE}
     ), timeline(
         id, task_id, kind, status, previous_status, revision, created_at, seq,
         outcome, review_task_id
@@ -195,27 +212,42 @@ class ActivityMetadata(TypedDict):
     counts: dict[str, int]
 
 
-class ActivityView(ActivityMetadata):
+class ActivityRows(TypedDict):
+    counts: dict[str, int]
     rows: list[dict[str, object]]
     total: int
+
+
+class ActivityView(ActivityRows):
+    projects: list[str]
+
+
+class DesktopActivity(ActivityRows):
+    project: str
 
 
 def projects(db: sqlite3.Connection) -> list[str]:
     return [project for (project,) in db.execute(f"{PROJECTS_SQL} ORDER BY project")]
 
 
-def metadata(db: sqlite3.Connection, project: str | None) -> ActivityMetadata:
+def task_counts(
+    db: sqlite3.Connection, project: str | None, coordinator: str | None
+) -> dict[str, int]:
     counts = dict.fromkeys(("running", "waiting", "closed"), 0)
     for status, total in db.execute(
-        """SELECT CASE WHEN status IN ('running', 'stopping') THEN 'running'
+        f"""SELECT CASE WHEN status IN ('running', 'stopping') THEN 'running'
                        WHEN status IN ('accepted', 'cancelled') THEN 'closed'
                        ELSE 'waiting' END, COUNT(*)
-           FROM coord_workflow_tasks WHERE (? IS NULL OR coordinator_directory = ?)
+           FROM coord_workflow_tasks t WHERE {TASK_SCOPE}
            GROUP BY 1""",
-        (project, project),
+        {"project": project, "coordinator": coordinator},
     ):
         counts[status] = total
-    return {"projects": projects(db), "counts": counts}
+    return counts
+
+
+def metadata(db: sqlite3.Connection, project: str | None) -> ActivityMetadata:
+    return {"projects": projects(db), "counts": task_counts(db, project, None)}
 
 
 def graph_links(
@@ -296,7 +328,60 @@ def activity(
     store: Store, view: str, project: str | None, _task: str | None = None
 ) -> ActivityView:
     project = canonical(project) if project else None
+    with store._conn() as db, db:
+        db.execute("BEGIN")
+        return {**read_activity(db, view, project), "projects": projects(db)}
+
+
+def desktop(
+    store: Store, view: str, origin: str, session: str, task: str | None
+) -> DesktopActivity:
+    with store._conn() as db, db:
+        db.execute("BEGIN")
+        project, coordinator = desktop_scope(db, origin, session)
+        return {
+            **read_activity(db, view, project, coordinator, task),
+            "project": project,
+        }
+
+
+def desktop_scope(db: sqlite3.Connection, origin: str, session: str) -> tuple[str, str]:
+    worker = db.execute(
+        """SELECT directory, coordinator_directory, coordinator
+           FROM coord_workflow_tasks WHERE session_id = ?""",
+        (session,),
+    ).fetchone()
+    if worker is not None:
+        if worker["directory"] == origin:
+            return worker["coordinator_directory"], worker["coordinator"]
+    elif db.execute(
+        """SELECT 1 FROM coord_workflow_tasks
+           WHERE coordinator_directory = :origin AND coordinator = :session
+           UNION ALL
+           SELECT 1 FROM coord_workspaces
+           WHERE coordinator_directory = :origin AND coordinator = :session
+           UNION ALL
+           SELECT 1 FROM coord_decisions
+           WHERE project_directory = :origin AND coordinator = :session
+           LIMIT 1""",
+        {"origin": origin, "session": session},
+    ).fetchone():
+        return origin, session
+    raise Forbidden("Coord has no session binding for this directory")
+
+
+def read_activity(
+    db: sqlite3.Connection,
+    view: str,
+    project: str | None,
+    coordinator: str | None = None,
+    task: str | None = None,
+) -> ActivityRows:
     queries = {
+        "tasks": (
+            DESKTOP_TASK_SQL,
+            f"CASE WHEN t.id = :task THEN 0 ELSE 1 END, {TASK_ORDER}",
+        ),
         "team": (TEAM_SQL, TASK_ORDER),
         "resources": (RESOURCE_SQL, TASK_ORDER),
         "graph": (GRAPH_SQL, TASK_ORDER),
@@ -320,29 +405,36 @@ def activity(
         ),
     }
     query, order = queries[view]
-    params = {"project": project, "limit": ROW_LIMIT}
-    with store._conn() as db, db:
-        db.execute("BEGIN")
-        summary = metadata(db, project)
-        (total,) = db.execute(f"SELECT COUNT(*) FROM ({query})", params).fetchone()
-        rows: list[dict[str, object]] = [
-            dict(row)
-            for row in db.execute(f"{query} ORDER BY {order} LIMIT :limit", params)
-        ]
-        if view in {"team", "graph"}:
-            add_schedule(db, rows)
-        if view == "resources":
-            add_usage(db, rows)
-            rows.sort(key=lambda row: not row["observed_sessions"])
-        if view == "architecture":
-            for row in rows:
-                for field in ("components", "replaces", "reviewed_conflicts"):
-                    row[field] = json.loads(str(row[field]))
-        if view == "graph" and rows:
-            graph_links(db, rows, project)
-        if view == "workspaces":
-            for row in rows:
-                if row["kind"] == "original":
-                    directory = str(row["directory"])
-                    row["name"] = Path(directory).name or directory
-        return {**summary, "rows": rows, "total": total}
+    params = {
+        "project": project,
+        "coordinator": coordinator,
+        "task": task,
+        "limit": ROW_LIMIT,
+        "detail_limit": TASK_DETAIL_LIMIT,
+    }
+    (total,) = db.execute(f"SELECT COUNT(*) FROM ({query})", params).fetchone()
+    rows: list[dict[str, object]] = [
+        dict(row)
+        for row in db.execute(f"{query} ORDER BY {order} LIMIT :limit", params)
+    ]
+    if view in {"team", "graph"}:
+        add_schedule(db, rows)
+    if view == "resources":
+        add_usage(db, rows)
+        rows.sort(key=lambda row: not row["observed_sessions"])
+    if view == "architecture":
+        for row in rows:
+            for field in ("components", "replaces", "reviewed_conflicts"):
+                row[field] = json.loads(str(row[field]))
+    if view == "graph" and rows:
+        graph_links(db, rows, project)
+    if view == "workspaces":
+        for row in rows:
+            if row["kind"] == "original":
+                directory = str(row["directory"])
+                row["name"] = Path(directory).name or directory
+    return {
+        "counts": task_counts(db, project, coordinator),
+        "rows": rows,
+        "total": total,
+    }
