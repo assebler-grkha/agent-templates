@@ -22,6 +22,21 @@ ROLES = {
 }
 
 
+def task_model(value: object) -> dict[str, str] | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, dict)
+        or not {"provider_id", "id"} <= value.keys() <= {"provider_id", "id", "variant"}
+        or any(
+            not isinstance(part, str) or not part.strip() or len(part) > 256
+            for part in value.values()
+        )
+    ):
+        raise Invalid("Model requires provider_id, id and an optional variant")
+    return value
+
+
 class Workflow:
     def __init__(self, store: Store, worktrees: Path) -> None:
         self.store = store
@@ -72,6 +87,7 @@ class Workflow:
         ):
             raise Invalid("Title, description and acceptance criteria are required")
         writable = ROLES[role]
+        model = task_model(data.get("model"))
         mode = data.get("worktree", False)
         with self.transaction() as db:
             existing = db.execute(
@@ -79,6 +95,8 @@ class Workflow:
                 (data["key"],),
             ).fetchone()
             if existing:
+                if json.loads(existing["brief"]).get("model") != model:
+                    raise Conflict("Task request already uses a different model")
                 return dict(existing)
             requester = data["session"]
             parent = db.execute(
@@ -123,13 +141,13 @@ class Workflow:
             coord_dir = (
                 parent["coordinator_directory"] if parent else canonical(data["origin"])
             )
-            brief = json.dumps(
-                {
-                    field: data.get(field, "")
-                    for field in ("description", "context", "rules", "acceptance")
-                },
-                ensure_ascii=False,
-            )
+            fields = {
+                field: data.get(field, "")
+                for field in ("description", "context", "rules", "acceptance")
+            }
+            if model:
+                fields["model"] = model
+            brief = json.dumps(fields, ensure_ascii=False)
             db.execute(
                 """INSERT INTO coord_workflow_tasks
                    (id, request_key, coordinator, requester, coordinator_directory, parent_id, workspace_id,

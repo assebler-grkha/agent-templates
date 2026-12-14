@@ -11,7 +11,8 @@ const roles = ["coord-builder", "coord-reviewer", "coord-tester", "coord-researc
 const python = promisify(execFile);
 
 type ToolContext = { sessionID: string; agent: string; messageID: string; id: string };
-type Task = { id: string; title: string; status: string; directory: string; role: string;
+type TaskModel = { provider_id: string; id: string; variant?: string };
+type Task = { id: string; title: string; status: string; directory: string; role: string; coordinator: string;
   requester: string; session_id: string | null; brief: string; managed: number; revision: number };
 type Notice = { id: string; task_id: string; recipient: string; text: string };
 type Workspace = { id: string; directory: string; status: string };
@@ -123,22 +124,46 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       });
     }
 
+    async function inheritedModel(task: Task) {
+      // A global *-free default can be persisted on the calling session.
+      // Only a task or its target role can opt into that model explicitly.
+      const inheritable = (id: string) => !/(?:^|[-:/])free$/i.test(id);
+      for (const sessionID of new Set([task.requester, task.coordinator])) {
+        const session = await ctx.session.get({ sessionID }).catch((error: unknown) => {
+          if (!missingSession(error)) throw error;
+          return undefined;
+        });
+        if (session?.model && inheritable(session.model.id)) return session.model;
+      }
+      const { data } = await ctx.agent.get({ agentID: "coord-coordinator" });
+      if (data.model && inheritable(data.model.id)) return data.model;
+      throw new Error("Задайте модель роли или координатора. Автоматический выбор бесплатной модели отключён.");
+    }
+
+    async function taskModel(task: Task, requested?: TaskModel | null) {
+      const location = { directory: task.directory };
+      const model = requested
+        ? { providerID: requested.provider_id, id: requested.id, variant: requested.variant }
+        : (await ctx.agent.get({ agentID: task.role })).data.model ?? await inheritedModel(task);
+      const { data } = await ctx.model.list({ location });
+      const selected = data.find((item) => item.providerID === model.providerID && item.id === model.id);
+      const name = `${model.providerID}/${model.id}`;
+      if (!selected?.enabled) throw new Error(`Модель ${name} недоступна для ${task.role}.`);
+      if (model.variant && model.variant !== "default" && !selected.variants.some((item) => item.id === model.variant)) {
+        throw new Error(`Вариант ${name}#${model.variant} недоступен для ${task.role}.`);
+      }
+      return model;
+    }
+
     async function processTask(task: Task) {
+      const brief = JSON.parse(task.brief) as {
+        description: string; context: string; rules: string; acceptance: string; model?: TaskModel;
+      };
       if (!task.session_id) {
         const sessionID = openCodeID("ses", task.id);
-        const session = await ctx.session.get({ sessionID }).catch(async () => {
-          const parent = await ctx.session.get({ sessionID: task.requester });
-          let model = parent.model;
-          if (!model && parent.agent) {
-            model = (await ctx.agent.get({ agentID: parent.agent })).data.model;
-          }
-          if (!model) {
-            const messages = await ctx.session.context({ sessionID: parent.id });
-            const reply = [...messages].reverse().find((message) =>
-              message.type === "assistant" && (!parent.agent || message.agent === parent.agent));
-            if (reply?.type === "assistant") model = reply.model;
-          }
-          if (!model) throw new Error("Выберите модель в сессии, создавшей задачу Coord, и повторите запуск");
+        const session = await ctx.session.get({ sessionID }).catch(async (error: unknown) => {
+          if (!missingSession(error)) throw error;
+          const model = await taskModel(task, brief.model);
           try {
             return await ctx.session.create({
               id: sessionID, title: marker(task), agent: task.role, model,
@@ -165,7 +190,6 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       if (await restoreRole(task.session_id) !== task.role) {
         throw new Error("Сессия или каталог исполнителя не совпадает с назначением Coord.");
       }
-      const brief = JSON.parse(task.brief) as { description: string; context: string; rules: string; acceptance: string };
       await ctx.session.prompt({
         sessionID: task.session_id,
         id: openCodeID("msg", task.revision === 1 ? task.id : `${task.id}:${task.revision}`),
@@ -329,7 +353,10 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
         options: toolOptions,
         input: input({ role: { type: "string", enum: roles }, title: string, description: string,
           context: string, rules: string, acceptance: string, directory: string, workspace_id: string,
-          worktree: { type: "boolean" }, base: string }, ["role", "title", "description", "acceptance"]),
+          worktree: { type: "boolean" }, base: string,
+          model: { ...input({ provider_id: string, id: string, variant: string }, ["provider_id", "id"]),
+            description: "Явная модель задачи и необязательный вариант рассуждений. Без model используется профиль исполнителя, затем сессия автора и координатор." },
+        }, ["role", "title", "description", "acceptance"]),
         execute: (args, context) => tool("create", args as object, context),
       });
       editor.add({

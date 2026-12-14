@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import tempfile
@@ -5,7 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from core import Conflict, Forbidden, Store
+from core import Conflict, Forbidden, Invalid, Store
 from workflow import Workflow
 
 
@@ -106,6 +107,21 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(
             filtered["detail"], {"id": other["id"], "report": None, "error": None}
         )
+
+    def test_task_model_and_variant_survive_replay(self):
+        model = {"provider_id": "test-provider", "id": "test-model", "variant": "high"}
+        first = self.create("model", model=model)
+        self.assertEqual(json.loads(first["brief"])["model"], model)
+        self.assertEqual(self.create("model", model=model)["id"], first["id"])
+        with self.assertRaises(Conflict):
+            self.create("model", model={**model, "variant": "low"})
+        for bad in [
+            {"id": "test-model"},
+            {**model, "variant": " "},
+            {**model, "extra": 1},
+        ]:
+            with self.assertRaises(Invalid):
+                self.create("invalid", model=bad)
 
     def test_create_reserves_git_checkout_and_is_idempotent(self):
         task = self.create("first")

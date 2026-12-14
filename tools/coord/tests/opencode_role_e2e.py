@@ -4,6 +4,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -32,6 +33,9 @@ class Provider(BaseHTTPRequestHandler):
         user = next(
             (str(m["content"]) for m in reversed(messages) if m["role"] == "user"), ""
         )
+        route = re.search(r"ROUTE-[a-z-]+", user)
+        if route:
+            self.server.seen[route.group()] = data["model"]
         decision = None
         if REPORT in user:
             self.server.received.set()
@@ -137,12 +141,12 @@ def exercise(provider, project, runtime, opencode_port):
         return request(
             f"http://127.0.0.1:{runtime['port']}/opencode/{operation}",
             "Bearer " + runtime["token"],
-            dict(
-                origin=str(project),
-                agent="coord-coordinator",
-                session=owner["id"],
+            {
+                "origin": str(project),
+                "agent": "coord-coordinator",
+                "session": owner["id"],
                 **fields,
-            ),
+            },
         )
 
     task = coord(
@@ -158,7 +162,10 @@ def exercise(provider, project, runtime, opencode_port):
     provider.task_id = task["id"]
 
     def current():
-        return next(t for t in coord("list")["tasks"] if t["id"] == task["id"])
+        row = next(t for t in coord("list")["tasks"] if t["id"] == task["id"])
+        if row["status"] == "failed":
+            raise AssertionError(row["error"])
+        return row
 
     wait_for(
         lambda: current()["initial_sent"] and provider.started.is_set(),
@@ -192,6 +199,77 @@ def exercise(provider, project, runtime, opencode_port):
     print(
         "PASS coord_list, coord_report, coordinator delivery and release after acceptance"
     )
+    check_models(api, coord, provider, project)
+
+
+def check_models(api, coord, provider, project):
+    """Check selected sessions as well as requests reaching the local provider."""
+    task_model = {"provider_id": "role-test", "id": "explicit", "variant": "low"}
+    free = api(
+        "session",
+        {
+            "title": "Global free default",
+            "agent": "coord-coordinator",
+            "model": {"providerID": "role-test", "id": "global-free"},
+        },
+    )
+    cases = [
+        ("role", "coord-researcher", {}, "specialist", "high"),
+        ("task", "coord-researcher", {"model": task_model}, "explicit", "low"),
+        ("parent", "coord-reviewer", {}, "local", "default"),
+        ("coordinator", "coord-reviewer", {"session": free["id"]}, "owner", "high"),
+        (
+            "bad-model",
+            "coord-researcher",
+            {"model": {**task_model, "id": "missing"}},
+            None,
+            None,
+        ),
+        (
+            "bad-variant",
+            "coord-researcher",
+            {"model": {**task_model, "variant": "missing"}},
+            None,
+            None,
+        ),
+    ]
+    for name, role, fields, expected, variant in cases:
+        tag = "ROUTE-" + name
+        actor = {"session": fields["session"]} if "session" in fields else {}
+        task = coord(
+            "create",
+            key=tag,
+            role=role,
+            title=tag,
+            description="Check routing",
+            acceptance="Respond",
+            directory=str(project),
+            **fields,
+        )
+
+        def completed():
+            current = next(
+                t for t in coord("list", **actor)["tasks"] if t["id"] == task["id"]
+            )
+            if current["status"] == "failed" or tag in provider.seen:
+                return current
+
+        current = wait_for(completed, tag)
+        if expected is None:
+            assert current["status"] == "failed" and not current["session_id"], (
+                current.get("error")
+            )
+            assert "missing" in current["error"] and tag not in provider.seen, tag
+        else:
+            assert current["session_id"], current.get("error")
+            model = api("session/" + current["session_id"])["model"]
+            assert (model["providerID"], model["id"], model.get("variant")) == (
+                "role-test",
+                expected,
+                variant,
+            ), model
+            assert provider.seen[tag] == expected, provider.seen
+        print("PASS", tag, expected or "no launch", variant or "", flush=True)
 
 
 def check_switches(api, path, ready):
@@ -239,7 +317,11 @@ def prepare(root, provider):
     (cfg / "plugins").mkdir()
     shutil.copyfile(ROOT / "plugins/opencode/coord.ts", cfg / "plugins/coord.ts")
     config = {
-        "model": "role-test/local",
+        "model": "role-test/global-free",
+        "agents": {
+            "coord-coordinator": {"model": "role-test/owner#high"},
+            "coord-researcher": {"model": "role-test/specialist#high"},
+        },
         "policies": [
             {"action": "provider.use", "resource": "*", "effect": "deny"},
             {"action": "provider.use", "resource": "role-test", "effect": "allow"},
@@ -252,7 +334,23 @@ def prepare(root, provider):
                     "baseURL": f"http://127.0.0.1:{provider.server_port}/v1",
                     "apiKey": "test-only",
                 },
-                "models": {"local": {"name": "local", "tool_call": True}},
+                "models": {
+                    name: {
+                        "name": name,
+                        "tool_call": True,
+                        "variants": [
+                            {"id": strength, "settings": {"reasoningEffort": strength}}
+                            for strength in ("low", "high")
+                        ],
+                    }
+                    for name in (
+                        "local",
+                        "global-free",
+                        "owner",
+                        "specialist",
+                        "explicit",
+                    )
+                },
             }
         },
     }
@@ -346,6 +444,7 @@ if __name__ == "__main__":
     ) as temp:
         with ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
             server.started = threading.Event()
+            server.seen = {}
             server.listed = threading.Event()
             server.received = threading.Event()
             threading.Thread(target=server.serve_forever, daemon=True).start()
