@@ -132,7 +132,7 @@ class DesktopTest(unittest.TestCase):
             with self.subTest(origin=origin), self.assertRaises(Invalid):
                 self.query(origin=origin)
 
-    def test_discloses_bounded_details_for_selected_task_only(self) -> None:
+    def test_discloses_bounded_details_for_scoped_tasks(self) -> None:
         self.task("elsewhere", project=self.other)
         self.task("selected", parent="elsewhere")
         for number in range(ROW_LIMIT):
@@ -141,6 +141,10 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(listing["total"], ROW_LIMIT + 1)
         self.assertEqual(len(listing["rows"]), ROW_LIMIT)
         self.assertNotIn("selected", {row["id"] for row in listing["rows"]})
+        self.assertNotIn("elsewhere", {row["id"] for row in listing["rows"]})
+        for row in listing["rows"]:
+            self.assertEqual(row["report"], "r" * TASK_DETAIL_LIMIT)
+            self.assertEqual(row["error"], "e" * TASK_DETAIL_LIMIT)
         for task_id in ("elsewhere", "selected"):
             rows = {row["id"]: row for row in self.query(task=task_id)["rows"]}
             self.assertNotIn("elsewhere", rows)

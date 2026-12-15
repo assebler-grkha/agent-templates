@@ -112,34 +112,12 @@ function Team(props: { ctx: Context; session: MountedSession }) {
   const [selected, select] = createSignal("");
   const [refresh, reload] = createSignal(0);
   const [data, setData] = createSignal<Snapshot>();
-  const [detailID, setDetailID] = createSignal("");
   const [status, setStatus] = createSignal<keyof typeof messages | "ok">("loading");
-  const items = createMemo(() => describe(view(), data()?.rows ?? [], detailID()));
+  const items = createMemo(() => describe(view(), data()?.rows ?? []));
   const current = createMemo(() => items().find(row => row.id === selected()) ?? items()[0]);
   const project = () => data()?.project ?? session.directory;
   const projectName = () => project().split(/[/\\]/).filter(Boolean).at(-1) || project();
   const count = () => data() && data()!.total > items().length ? `Показано ${items().length} из ${data()!.total}` : String(items().length);
-
-  async function loadTask(id: string) {
-    try {
-      const response = await ctx.client.rpc(Desktop).snapshot(
-        { sessionID: session.id, view: "tasks", task: id }, {}
-      ) as Reply;
-      if (selected() !== id) return;
-      setStatus(response.state);
-      if (response.state === "ok") {
-        setDetailID(id);
-        setData(response.snapshot);
-      } else setData(undefined);
-    } catch {
-      if (selected() === id) { setStatus("offline"); setData(undefined); }
-    }
-  }
-
-  function choose(id: string) {
-    select(id);
-    void loadTask(id);
-  }
 
   createEffect(() => {
     refresh();
@@ -151,19 +129,16 @@ function Team(props: { ctx: Context; session: MountedSession }) {
     let timer: ReturnType<typeof setTimeout>;
     async function update() {
       if (document.hidden || signal.aborted) return;
-      const task = kind === "tasks" ? selected() : "";
       try {
         const response = await ctx.client.rpc(Desktop).snapshot(
-          { sessionID: session.id, view: kind, ...(task ? { task } : {}) }, { signal }
+          { sessionID: session.id, view: kind }, { signal }
         ) as Reply;
         if (signal.aborted) return;
-        if (kind === "tasks" && selected() !== task) return;
         setStatus(response.state);
         if (response.state === "ok") {
-          setDetailID(task);
           setData(response.snapshot);
           if (kind === "tasks" && response.snapshot.rows.length &&
-              !response.snapshot.rows.some(row => row.id === task)) choose(response.snapshot.rows[0].id);
+              !response.snapshot.rows.some(row => row.id === selected())) select(response.snapshot.rows[0].id);
         } else setData(undefined);
       } catch {
         if (!signal.aborted) { setStatus("offline"); setData(undefined); }
@@ -213,14 +188,14 @@ function Team(props: { ctx: Context; session: MountedSession }) {
           <div class="cd-section-head"><span>{views[view()]}</span><small>{count()}</small></div>
           <div class="cd-list">
             <For each={items()}>{row =>
-              <button type="button" aria-pressed={row.id === current()?.id} onClick={() => choose(row.id)}>
+              <button type="button" aria-pressed={row.id === current()?.id} onClick={() => select(row.id)}>
                 <span class="cd-row-text"><strong>{row.title}</strong><small>{row.subtitle}</small></span>
                 <span class="cd-mark" data-tone={row.mark[1]}>{row.mark[0]}</span>
               </button>
             }</For>
           </div>
         </section>
-        <Details ui={ui} item={current()!} select={choose} open={open}/>
+        <Details ui={ui} item={current()!} select={select} open={open}/>
       </Show>
     </div>
     <footer class="cd-footer">

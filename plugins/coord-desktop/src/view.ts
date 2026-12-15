@@ -13,7 +13,7 @@ const states: Record<string, Badge> = {
 };
 export type Item = TeamRow & { mark: Badge; session?: string };
 
-export function describe(view: View, rows: Row[], reportID?: string): Item[] {
+export function describe(view: View, rows: Row[]): Item[] {
   if (view !== "tasks") {
     return teamRows(view, rows, roles, states).map((row, i): Item => ({
       ...row, mark: row.mark ?? states[row.status ?? ""] ?? [row.status ?? "—", "closed"],
@@ -26,7 +26,6 @@ export function describe(view: View, rows: Row[], reportID?: string): Item[] {
     const fallback = status === "cancelled"
       ? "Задача отменена, отчёт не отправлялся."
       : "Исполнитель ещё не отправил отчёт.";
-    const detailPending = row.id !== reportID && Boolean(Number(row.has_report ?? 0) || Number(row.has_error ?? 0));
     return {
       id: row.id, title: String(row.title), subtitle: role,
       mark: states[status] ?? [status, "closed"],
@@ -34,8 +33,7 @@ export function describe(view: View, rows: Row[], reportID?: string): Item[] {
       fields: [
         ["Исполнитель", role + " · Версия " + row.revision],
         ["Ветка", row.branch ? String(row.branch).replace(/^refs\/heads\//, "") : "Без ветки"],
-        [row.error ? "Ошибка" : "Отчёт", detailPending ? "Загрузка…" :
-          String(row.error || row.report || fallback)],
+        [row.error ? "Ошибка" : "Отчёт", String(row.error || row.report || fallback)],
         ["Рабочий каталог", String(row.directory)], ["Задача Coord", row.id],
       ],
     };
