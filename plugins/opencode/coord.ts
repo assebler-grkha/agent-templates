@@ -17,6 +17,7 @@ type Task = { id: string; title: string; status: string; directory: string; role
   coordinator: string; requester: string; session_id: string | null; brief: string; managed: number;
   revision: number; session_generation?: number; checkpoint?: Checkpoint | null; revision_text?: string | null;
   handoff_requested?: number;
+  artifact_directory?: string;
   acceptance_verification?: { checks: AcceptanceCheck[]; require_independent_review: boolean } };
 type Notice = { id: string; task_id: string; recipient: string; text: string; from_address?: string };
 type Workspace = { id: string; directory: string; status: string };
@@ -219,6 +220,11 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           ] : []),
           `Ограничения:\n${brief.rules}`,
           `Критерии приёмки:\n${brief.acceptance}`,
+          ...(task.artifact_directory ? [
+            `Временные артефакты этой задачи: ${task.artifact_directory}`,
+            "Перед каждой тяжёлой сборкой вызови coord_resource_check. Если reason задан, не начинай сборку, сохрани прогресс и сообщи координатору.",
+            "Направляй воспроизводимые результаты и локальные кэши в каталог артефактов. Сборку запускай на переднем плане. Сохрани нужный результат до отчёта, поскольку демон удаляет временный каталог после закрытия задачи.",
+          ] : []),
           ...(task.acceptance_verification?.checks.length ? [
             "Критерии с обязательными проверками:\n" + task.acceptance_verification.checks
               .map((check) => `- ${check.id} (${check.kind}): ${check.description}`).join("\n"),
@@ -380,7 +386,8 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
     async function tool(operation: string, input: object, context: ToolContext) {
       let agent = context.agent;
       // An in-flight tool call may still carry the previous agent after a switch.
-      if (operation === "report" || operation === "checkpoint" || (operation === "list" && agent !== "coord-coordinator")) {
+      if (operation === "report" || operation === "checkpoint" ||
+          ((operation === "list" || operation === "resource-check") && agent !== "coord-coordinator")) {
         agent = (await restoreRole(context.sessionID)) ?? agent;
       }
       if (agent !== "coord-coordinator" && !roles.includes(agent)) {
@@ -569,6 +576,13 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
           }
           return tool("experience", args as object, context);
         },
+      });
+      editor.add({
+        name: "resource_check",
+        description: "Проверить свободное место и доступную RAM перед тяжёлой сборкой. reason сообщает о блокировке. Координатор также видит результаты уборки своей команды.",
+        options: toolOptions,
+        input: input({}, []),
+        execute: async (_args, context) => messageTool("resource-check", {}, context),
       });
       editor.add({
         name: "budget",
