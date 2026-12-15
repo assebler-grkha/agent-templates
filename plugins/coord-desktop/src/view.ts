@@ -22,15 +22,20 @@ export function describe(view: View, rows: Row[], reportID?: string): Item[] {
   }
   return rows.map((row): Item => {
     const role = roles[String(row.role)] ?? String(row.role);
+    const status = String(row.status);
+    const fallback = status === "cancelled"
+      ? "Задача отменена, отчёт не отправлялся."
+      : "Исполнитель ещё не отправил отчёт.";
+    const detailPending = row.id !== reportID && Boolean(Number(row.has_report ?? 0) || Number(row.has_error ?? 0));
     return {
       id: row.id, title: String(row.title), subtitle: role,
-      mark: states[String(row.status)] ?? [String(row.status), "closed"],
+      mark: states[status] ?? [status, "closed"],
       session: typeof row.session_id === "string" ? row.session_id : undefined,
       fields: [
         ["Исполнитель", role + " · Версия " + row.revision],
         ["Ветка", row.branch ? String(row.branch).replace(/^refs\/heads\//, "") : "Без ветки"],
-        [row.error ? "Ошибка" : "Отчёт", row.id !== reportID ? "Загрузка…" :
-          String(row.error || row.report || "Исполнитель ещё не отправил отчёт.")],
+        [row.error ? "Ошибка" : "Отчёт", detailPending ? "Загрузка…" :
+          String(row.error || row.report || fallback)],
         ["Рабочий каталог", String(row.directory)], ["Задача Coord", row.id],
       ],
     };

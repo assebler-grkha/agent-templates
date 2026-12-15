@@ -68,7 +68,9 @@ DESKTOP_TASK_SQL = f"""
     SELECT t.id, SUBSTR(t.title, 1, 512) AS title, t.role, t.status, t.session_id,
            t.directory, t.branch, t.revision, t.coordinator, p.id AS parent_id,
            CASE WHEN t.id = :task THEN SUBSTR(t.report, 1, :detail_limit) END AS report,
-           CASE WHEN t.id = :task THEN SUBSTR(t.error, 1, :detail_limit) END AS error
+           CASE WHEN t.id = :task THEN SUBSTR(t.error, 1, :detail_limit) END AS error,
+           CASE WHEN length(trim(coalesce(t.report, ''))) > 0 THEN 1 ELSE 0 END AS has_report,
+           CASE WHEN length(trim(coalesce(t.error, ''))) > 0 THEN 1 ELSE 0 END AS has_error
     FROM coord_workflow_tasks t
     LEFT JOIN coord_workflow_tasks p ON p.id = t.parent_id AND p.coordinator = t.coordinator
         AND p.coordinator_directory = t.coordinator_directory
