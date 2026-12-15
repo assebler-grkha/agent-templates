@@ -8,7 +8,7 @@ export const roles: Record<string, string> = {
 const states: Record<string, Badge> = {
   queued: ["В очереди", "waiting"], creating: ["Создание", "waiting"], start: ["Запуск", "waiting"],
   running: ["В работе", "running"], stopping: ["Остановка", "running"],
-  reported: ["Есть отчёт", "waiting"], failed: ["Ошибка", "waiting"],
+  reported: ["Есть отчёт", "waiting"], failed: ["Ошибка", "failed"],
   accepted: ["Принята", "closed"], cancelled: ["Отменена", "closed"],
 };
 export type Item = TeamRow & { mark: Badge; session?: string };
