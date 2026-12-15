@@ -240,7 +240,11 @@ def stop_daemon() -> bool:
             ["taskkill", "/PID", str(pid), "/F"],
             capture_output=True,
             check=True,
-            **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+            **(
+                {"creationflags": subprocess.CREATE_NO_WINDOW}
+                if os.name == "nt"
+                else {}
+            ),
         )
     else:
         os.kill(pid, signal.SIGTERM)

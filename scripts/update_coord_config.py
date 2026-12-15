@@ -8,14 +8,25 @@ import os
 import sys
 from pathlib import Path
 
-DB_DEFAULT = (
-    os.environ.get("COORD_DB")
-    or os.environ.get("AGENTDB_PATH")
-    or str(
-        Path.home() / ".opencode-mcp" / "pathfinder-app" / ".agentdb" / "pathfinder.db"
+
+def default_db() -> str:
+    if value := os.environ.get("COORD_DB"):
+        return value
+    runtime = Path(
+        os.environ.get("COORD_RUNTIME_DIR")
+        or Path.home() / ".agent-templates" / "coord"
     )
-)
+    configured = runtime / "db-path.txt"
+    if configured.is_file():
+        value = configured.read_text(encoding="utf-8-sig").strip()
+        if value:
+            return value
+    return str(runtime / "coord.db")
+
+
+DB_DEFAULT = default_db()
 RUNTIME = Path.home() / ".agent-templates" / "tools" / "coord" / "coord_mcp.py"
+AGENTDB_RUNTIME = Path.home() / ".agent-templates" / "tools" / "agentdb" / "server.py"
 PY = sys.executable
 
 
@@ -29,8 +40,10 @@ def update_opencode(db: str, apply: bool) -> None:
     # agentdb explicit path
     if "agentdb" in mcp:
         env = mcp["agentdb"].setdefault("environment", {})
-        env.setdefault("AGENTDB_PATH", db)
-        env.setdefault("COORD_DB", db)
+        env["AGENTDB_PATH"] = db
+        env.pop("COORD_DB", None)
+        if AGENTDB_RUNTIME.is_file():
+            mcp["agentdb"]["command"] = [PY, str(AGENTDB_RUNTIME)]
     # coord entry
     mcp["coord"] = {
         "type": "local",
@@ -38,7 +51,6 @@ def update_opencode(db: str, apply: bool) -> None:
         "enabled": True,
         "timeout": 30000,
         "environment": {
-            "AGENTDB_PATH": db,
             "COORD_DB": db,
             "COORD_AGENT_APP": "opencode",
         },

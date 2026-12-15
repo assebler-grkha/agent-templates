@@ -24,17 +24,16 @@ def _default_opencode_db() -> str:
     for name in ("COORD_DB", "AGENTDB_PATH", "OPENCODE_AGENTDB_PATH"):
         if override := os.environ.get(name):
             return str(Path(override).expanduser())
-    bundle = Path.home() / ".agent-templates"
-    runtime = Path(os.environ.get("COORD_RUNTIME_DIR") or bundle / "coord")
+    runtime = Path(
+        os.environ.get("COORD_RUNTIME_DIR")
+        or Path.home() / ".agent-templates" / "coord"
+    )
     configured = runtime / "db-path.txt"
     if configured.is_file() and (
         db := configured.read_text(encoding="utf-8-sig").strip()
     ):
         return db
-    legacy = (
-        Path.home() / ".opencode-mcp" / "pathfinder-app" / ".agentdb" / "pathfinder.db"
-    )
-    return str(legacy if legacy.exists() else bundle / "agentdb" / "memory.db")
+    return str(runtime / "coord.db")
 
 
 ANTIGRAVITY_DIR = os.environ.get(

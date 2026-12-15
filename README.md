@@ -191,7 +191,7 @@ agent-templates/
 
 [AgentDB](tools/agentdb) хранит документы в SQLite и предоставляет инструменты поиска, записи, проверки состояния и чтения памяти. При установке для OpenCode установщик подключает AgentDB к базе работающего Coord. Путь можно проверить инструментом `agentdb_status`.
 
-При отдельном запуске AgentDB путь выбирается в таком порядке: `--db`, `AGENTDB_PATH`, `OPENCODE_AGENTDB_PATH`, существующая база Pathfinder, затем `~/.agent-templates/agentdb/memory.db`.
+По умолчанию AgentDB и Coord используют отдельную базу `~/.agent-templates/coord/coord.db`. Она создаётся автоматически при инициализации MCP Coord. При отдельном запуске AgentDB путь выбирается в таком порядке: `--db`, `AGENTDB_PATH`, `OPENCODE_AGENTDB_PATH`, затем `~/.agent-templates/coord/coord.db`. Для Coord действует порядок `COORD_DB`, `db-path.txt` в каталоге состояния Coord, затем `coord.db` в том же каталоге.
 
 Для отдельной регистрации домена проекта:
 

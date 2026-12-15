@@ -1,14 +1,19 @@
 import os
+import sqlite3
+import sys
 import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 sys_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import sys
 
 sys.path.insert(0, sys_path)
 
+import core
 from core import Store, CoordError, Conflict, Forbidden, RateLimited, Invalid
 
 
@@ -228,6 +233,73 @@ class TestEvents(Base):
         self.assertTrue(any(e["type"] == "message.sent" for e in evs))
         last = evs[-1]["seq"]
         self.assertEqual(self.s.events_since(self.ws, last), [])
+
+
+class TestDatabasePath(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.runtime = self.root / "runtime"
+        self.runtime.mkdir()
+        legacy = (
+            self.root
+            / ".opencode-mcp"
+            / "pathfinder-app"
+            / ".agentdb"
+            / "pathfinder.db"
+        )
+        legacy.parent.mkdir(parents=True)
+        legacy.touch()
+        self.env = {
+            key: value
+            for key, value in os.environ.items()
+            if key
+            not in (
+                "COORD_DB",
+                "AGENTDB_PATH",
+                "OPENCODE_AGENTDB_PATH",
+                "COORD_RUNTIME_DIR",
+            )
+        }
+        self.env["COORD_RUNTIME_DIR"] = str(self.runtime)
+        self.home = self.enterContext(
+            patch.object(core.Path, "home", return_value=self.root)
+        )
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+
+    def test_default_database_is_created_without_legacy_fallback(self):
+        expected = self.runtime / "coord.db"
+        self.assertEqual(core.resolve_db_path(), expected)
+        self.assertEqual(core.ensure_schema(), expected)
+        self.assertTrue(expected.is_file())
+        conn = sqlite3.connect(expected)
+        try:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+        finally:
+            conn.close()
+        self.assertIn("coord_workflow_tasks", tables)
+        self.assertIn("documents", tables)
+
+    def test_coord_mcp_main_initializes_database(self):
+        import runpy
+        import fastmcp
+
+        script = Path(__file__).resolve().parents[1] / "coord_mcp.py"
+        with patch.object(fastmcp.FastMCP, "run", lambda self: None):
+            runpy.run_path(str(script), run_name="__main__")
+        self.assertTrue((self.runtime / "coord.db").is_file())
+
+    def test_env_override_and_db_path_file(self):
+        override = self.root / "override.db"
+        with patch.dict(os.environ, {"COORD_DB": str(override)}):
+            self.assertEqual(core.resolve_db_path(), override)
+        configured = self.root / "configured.db"
+        (self.runtime / "db-path.txt").write_text(str(configured), encoding="utf-8")
+        self.assertEqual(core.resolve_db_path(), configured)
 
 
 if __name__ == "__main__":

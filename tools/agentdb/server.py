@@ -7,7 +7,7 @@ Provides 5 MCP tools, API-compatible with the legacy external server:
 
 Differences from the legacy script:
 - DB path resolves via `--db` > `$AGENTDB_PATH` > `$OPENCODE_AGENTDB_PATH` >
-  legacy pathfinder.db (if present) > `~/.agent-templates/agentdb/memory.db`.
+  `~/.agent-templates/coord/coord.db` (shared with Coord).
 - Schema auto-initializes on first run (no FileNotFoundError on fresh install).
 
 Usage:
@@ -57,7 +57,7 @@ DEFAULTS = {"backend": "likelike", "version": "1.0.0"}
 
 mcp = FastMCP(name="AgentDB", version="1.0.0")
 
-DB_PATH = Path.home() / ".agent-templates" / "agentdb" / "memory.db"
+DB_PATH = Path.home() / ".agent-templates" / "coord" / "coord.db"
 
 
 def _resolve_db(cli_arg: str | None) -> Path:
@@ -67,12 +67,16 @@ def _resolve_db(cli_arg: str | None) -> Path:
         override = os.environ.get(env)
         if override:
             return Path(override).expanduser()
-    legacy = (
-        Path.home() / ".opencode-mcp" / "pathfinder-app" / ".agentdb" / "pathfinder.db"
+    runtime = Path(
+        os.environ.get("COORD_RUNTIME_DIR")
+        or Path.home() / ".agent-templates" / "coord"
     )
-    if legacy.exists():
-        return legacy
-    return Path.home() / ".agent-templates" / "agentdb" / "memory.db"
+    configured = runtime / "db-path.txt"
+    if configured.is_file():
+        value = configured.read_text(encoding="utf-8-sig").strip()
+        if value:
+            return Path(value).expanduser()
+    return runtime / "coord.db"
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -192,12 +196,20 @@ def agentdb_store(
     try:
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute("SELECT 1 FROM documents WHERE id = ?", (doc_id,)).fetchone()
+            existing = conn.execute(
+                "SELECT 1 FROM documents WHERE id = ?", (doc_id,)
+            ).fetchone()
             conn.execute(
                 """INSERT INTO documents (id, domain, content, metadata, created_at) VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT(id) DO UPDATE SET content=excluded.content, metadata=excluded.metadata,
                    created_at=excluded.created_at""",
-                (doc_id, domain, content, json.dumps(value, ensure_ascii=False), datetime.now().isoformat()),
+                (
+                    doc_id,
+                    domain,
+                    content,
+                    json.dumps(value, ensure_ascii=False),
+                    datetime.now().isoformat(),
+                ),
             )
         msg = f"{'Updated' if existing else 'Saved'}: {doc_id} ({domain})"
     finally:

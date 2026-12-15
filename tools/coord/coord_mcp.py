@@ -12,7 +12,7 @@ from typing import Any, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import coordd  # noqa: E402
-from core import norm_workspace  # noqa: E402
+from core import ensure_schema, norm_workspace  # noqa: E402
 
 try:
     from fastmcp import FastMCP
@@ -410,4 +410,8 @@ def coord_turn_ended(
 
 
 if __name__ == "__main__":
+    try:
+        ensure_schema()
+    except Exception as e:  # noqa: BLE001
+        sys.stderr.write(f"coord schema init failed: {e}\n")
     mcp.run()

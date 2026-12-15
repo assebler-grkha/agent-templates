@@ -18,7 +18,7 @@ $openCodeConfig = if ($env:OPENCODE_CONFIG_DIR) { $env:OPENCODE_CONFIG_DIR } els
 $coordState = if ($env:COORD_RUNTIME_DIR) { $env:COORD_RUNTIME_DIR } else { Join-Path $runtimeRoot "coord" }
 $runtimeFile = Join-Path $coordState 'runtime.json'
 $absoluteDb = if ($DbPath) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DbPath) }
-$envDb = $env:COORD_DB, $env:AGENTDB_PATH, $env:OPENCODE_AGENTDB_PATH | Where-Object { $_ } | Select-Object -First 1
+$envDb = $env:COORD_DB
 if ($absoluteDb -and $envDb -and $absoluteDb -ne $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($envDb)) {
   throw 'The requested -DbPath conflicts with the database path set in the environment.'
 }
