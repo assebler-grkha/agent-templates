@@ -88,12 +88,8 @@ class Workflow:
                 raise Forbidden(
                     "Select the Coord coordinator or delegate from a running Coord task"
                 )
-            if parent and (
-                parent["status"] != "running" or parent["role"] != data["agent"]
-            ):
-                raise Forbidden(
-                    "Only the active primary role can delegate from its task"
-                )
+            if parent and parent["status"] != "running":
+                raise Forbidden("Only a running task can delegate")
             if parent and parent["role"] == role:
                 raise Invalid("Delegate to a different Coord role")
             coordinator = parent["coordinator"] if parent else requester
@@ -300,7 +296,7 @@ class Workflow:
     def report(self, data: dict) -> dict:
         with self.transaction() as db:
             task = self.task(db, data["id"])
-            if task["session_id"] != data["session"] or task["role"] != data["agent"]:
+            if task["session_id"] != data["session"]:
                 raise Forbidden("Only the assigned primary session can report")
             self.check_revision(task, data["revision"])
             report = data["text"].strip()

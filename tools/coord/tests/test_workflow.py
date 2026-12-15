@@ -71,13 +71,13 @@ class WorkflowTest(unittest.TestCase):
         )
         self.flow.started(task["id"], task["revision"])
 
-    def report(self, task, session):
+    def report(self, task, session, agent=None):
         return self.flow.report(
             dict(
                 id=task["id"],
                 revision=task["revision"],
                 session=session,
-                agent=task["role"],
+                agent=agent or task["role"],
                 kind="result",
                 text="Checked",
             )
@@ -122,6 +122,27 @@ class WorkflowTest(unittest.TestCase):
         self.start(isolated, "isolated-worker")
         self.assertEqual(
             self.git(isolated["directory"], "symbolic-ref", "HEAD"), isolated["branch"]
+        )
+
+    def test_assigned_task_authorizes_report_and_delegation_by_session(self):
+        parent = self.create("bound-parent", role="coord-reviewer")
+        self.start(parent, "worker")
+        child = self.create(
+            "bound-child", role="coord-researcher", session="worker", agent="build"
+        )
+        self.start(child, "child-worker")
+        with self.assertRaises(Forbidden):
+            self.report(child, "unassigned", agent="build")
+        with self.assertRaises(Forbidden):
+            self.create("unbound", session="lost", agent="build", worktree=True)
+        self.assertEqual(
+            self.report(child, "child-worker", agent="build")["status"], "reported"
+        )
+        self.flow.decide(
+            dict(id=child["id"], revision=1, session="worker", action="accept")
+        )
+        self.assertEqual(
+            self.report(parent, "worker", agent="build")["status"], "reported"
         )
 
     def test_nested_report_delivery_and_revision(self):

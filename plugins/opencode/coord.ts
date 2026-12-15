@@ -216,16 +216,18 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
       }).finally(() => { currentTick = undefined; });
     }
 
-    function tool(operation: string, input: object, context: ToolContext) {
-      if (context.agent !== "coord-coordinator" && !roles.includes(context.agent)) {
-        throw new Error("Работа Coord доступна назначенным primary-агентам Coord.");
+    async function tool(operation: string, input: object, context: ToolContext) {
+      let agent = context.agent;
+      if (agent !== "coord-coordinator" && !roles.includes(agent)) {
+        const { tasks } = await request<{ tasks: Task[] }>("list", { session: context.sessionID }, true);
+        const assigned = tasks.find((task) => task.session_id === context.sessionID);
+        if (!assigned) throw new Error("Работа Coord доступна назначенным primary-агентам Coord.");
+        agent = assigned.role;
       }
-      return request(operation, { ...input, session: context.sessionID, agent: context.agent,
-        key: `${context.sessionID}:${context.messageID}:${context.id}` }, true)
-        .then((result) => {
-          schedule();
-          return { content: JSON.stringify(result) };
-        });
+      const result = await request(operation, { ...input, session: context.sessionID, agent,
+        key: `${context.sessionID}:${context.messageID}:${context.id}` }, true);
+      schedule();
+      return { content: JSON.stringify(result) };
     }
 
     async function taskFor(session: string, id: string) {

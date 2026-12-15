@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import coordd
+import worktrees
 
 
 class CoordHttpTest(unittest.TestCase):
@@ -70,3 +71,24 @@ class CoordHttpTest(unittest.TestCase):
                 coordd.stop_daemon()
             kill.assert_not_called()
             run.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_windows_commands_hide_console(self):
+        completed = coordd.subprocess.CompletedProcess([], 0, "", "")
+        with (
+            patch.object(coordd.subprocess, "run", return_value=completed) as run,
+        ):
+            worktrees.git("repo", "status")
+            self.assertEqual(
+                run.call_args.kwargs["creationflags"],
+                coordd.subprocess.CREATE_NO_WINDOW,
+            )
+            with (
+                patch.object(coordd, "read_runtime", side_effect=[{"pid": 1}, None]),
+                patch.object(coordd, "compatible_runtime", return_value={"pid": 1}),
+            ):
+                self.assertTrue(coordd.stop_daemon())
+            self.assertEqual(
+                run.call_args.kwargs["creationflags"],
+                coordd.subprocess.CREATE_NO_WINDOW,
+            )

@@ -23,6 +23,7 @@ def git(
         errors="replace",
         timeout=60,
         check=False,
+        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
     )
     if check and result.returncode:
         raise Conflict(result.stderr.strip() or f"Git failed ({result.returncode})")
