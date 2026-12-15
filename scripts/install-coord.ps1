@@ -111,7 +111,8 @@ if (-not $NoConfig) {
   $plugins = Join-Path $openCodeConfig 'plugins'
   $agents = Join-Path $openCodeConfig 'agents'
   New-Item -ItemType Directory -Path $plugins, $agents -Force | Out-Null
-  Copy-Item -LiteralPath (Join-Path $openCodeSource 'coord.ts') -Destination $plugins -Force
+  & $PythonExe -B (Join-Path $RepoRoot 'scripts\coord_desktop.py') --repo $RepoRoot --runtime $runtimeRoot --config $openCodeConfig
+  if ($LASTEXITCODE -ne 0) { throw 'Coord Desktop installation failed' }
   Get-ChildItem -LiteralPath (Join-Path $openCodeSource 'agents') -Filter 'coord-*.md' -File | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination $agents -Force
   }

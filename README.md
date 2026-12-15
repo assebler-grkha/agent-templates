@@ -15,7 +15,7 @@
 
 ### 1. Подготовить зависимости
 
-Проверьте `git --version`, `python --version` или `python3 --version`, `node --version`, `rtk --version` и `opencode --version`. Требуются Git, Python 3.10+ с поддержкой `venv`, Node.js 22+, RTK 0.25+ и OpenCode V2 версии 2.5 или новее. Для Windows можно использовать Desktop или отдельный CLI. [Установка OpenCode](https://opencode.ai/docs/) · [Установка RTK](https://github.com/rtk-ai/rtk/blob/develop/docs/guide/getting-started/installation.md)
+Проверьте `git --version`, `python --version` или `python3 --version`, `node --version`, `rtk --version` и `opencode --version`. Требуются Git, Python 3.10+ с поддержкой `venv`, Node.js 22+ (сборка stage-пакета `coord-desktop`), RTK 0.25+ и OpenCode V2 версии 2.5 или новее. Для вкладки и настроек Coord в GUI нужен OpenCode Desktop 2.5.1+; серверная часть работает и с отдельным CLI. Для Windows можно использовать Desktop или отдельный CLI. [Установка OpenCode](https://opencode.ai/docs/) · [Установка RTK](https://github.com/rtk-ai/rtk/blob/develop/docs/guide/getting-started/installation.md)
 
 На Windows используйте соответствующую команду WinGet для каждой отсутствующей зависимости.
 
@@ -56,20 +56,20 @@ $opencode = (Get-Process -Name opencode-cli | Select-Object -First 1).Path
 python .\scripts\install-opencode.py --opencode $opencode
 ```
 
-Скрипт копирует рабочие файлы в `~/.agent-templates`, создаёт отдельное окружение Python для MCP-серверов и регистрирует их штатной командой `opencode mcp add --global`. Профили, плагины и скиллы устанавливаются в пользовательский каталог OpenCode. При заданном `OPENCODE_CONFIG_DIR` этот каталог используется для файлов профилей, плагинов и скиллов. MCP-записи сохраняются в глобальном конфиге, выбранном самим OpenCode. [Правила загрузки конфигурации OpenCode](https://opencode.ai/docs/config/)
+Скрипт копирует рабочие файлы в `~/.agent-templates`, создаёт отдельное окружение Python для MCP-серверов и регистрирует их штатной командой `opencode mcp add --global`. Для GUI-плагина `coord-desktop` он собирает stage-пакет (`npm ci` при необходимости и `npm run stage` в `plugins/coord-desktop`) и устанавливает его в `~/.agent-templates/plugins/coord-desktop/stage`. Профили, остальные плагины и скиллы устанавливаются в пользовательский каталог OpenCode. При заданном `OPENCODE_CONFIG_DIR` этот каталог используется для файлов профилей, плагинов, скиллов и конфигурации OpenCode (`opencode.json` или `opencode.jsonc`). В конфигурации в массив `plugins` добавляется `file:///.../.agent-templates/plugins/coord-desktop/stage` (путь установленного пакета). Если в `plugins/` профиля остался старый одиночный `coord.ts`, он переносится в `backup/coord.ts.<время>.bak` и больше не загружается, поэтому `coord.workflow` существует в одном экземпляре. MCP-записи сохраняются в глобальном конфиге, выбранном самим OpenCode. [Правила загрузки конфигурации OpenCode](https://opencode.ai/docs/config/)
 
 | Компонент | Результат установки |
 | --- | --- |
-| Coord | Локальная служба с панелью, плагин `coord.workflow` и профили `coord-coordinator`, `coord-builder`, `coord-reviewer`, `coord-tester`, `coord-researcher` |
+| Coord | Локальная служба с базой `~/.agent-templates/coord/coord.db`, HTML-панелью для диагностики, GUI-плагином `coord-desktop` (вкладка и настройки Coord в OpenCode Desktop, один `coord.workflow`) и профилями `coord-coordinator`, `coord-builder`, `coord-reviewer`, `coord-tester`, `coord-researcher` |
 | AgentDB | MCP-сервер `agentdb`, использующий ту же SQLite-базу, что и Coord |
 | Aislop | MCP-сервер `aislop` и CLI `tools/aislop/dist/cli.js` внутри рантайма |
 | Arch Tree | MCP-сервер `arch-tree`, локальный веб-интерфейс и файл графа в рантайме |
-| Плагины OpenCode | `auto-init`, `rtk`, `prefs-injector`, `free-usage-tracker` и `coord.workflow` |
+| Плагины OpenCode | `auto-init`, `rtk`, `prefs-injector`, `free-usage-tracker`; `coord.workflow` и GUI поставляются пакетом `coord-desktop` из `plugins/coord-desktop/stage` |
 | Скиллы и шаблоны | Скиллы из `skills/`, шаблоны правил и скрипты инициализации проектов |
 
-Папка уже установленного пакета плагина с тем же именем сохраняется. В этом случае проверьте, что OpenCode загружает его как активный. При повторной установке существующий файл графа Arch Tree сохраняется. Внешний MCP-сервер `codebase-memory-mcp` устанавливается отдельно и используется как дополнительный источник навигации по коду.
+Пакет `coord-desktop` устанавливается в `~/.agent-templates/plugins/coord-desktop/stage` и обновляется установщиком при повторном запуске. Его runtime-модули (`solid-js`, `@opencode/plugin`, `effect` и т.п.) предоставляет OpenCode, поэтому переносимая установка не зависит от `node_modules` репозитория. Для других плагинов папка уже установленного пакета с тем же именем сохраняется; в этом случае проверьте, что OpenCode загружает его как активный. При повторной установке существующий файл графа Arch Tree сохраняется. Внешний MCP-сервер `codebase-memory-mcp` устанавливается отдельно и используется как дополнительный источник навигации по коду.
 
-При обновлении работающего Coord проверьте, что его задачи завершены. На Windows штатный установщик перезапустит свободную службу. На Linux/macOS при обновлении файлов работающей службы закройте задачи, остановите её командой `python3 ~/.agent-templates/tools/coord/cli.py stop` и повторите установку.
+При обновлении работающего Coord проверьте, что его задачи завершены. На Windows штатный установщик перезапустит свободную службу. На Linux/macOS при обновлении файлов работающей службы закройте задачи, остановите её командой `python3 ~/.agent-templates/tools/coord/cli.py stop` и повторите установку. Схема собственной базы Coord (`~/.agent-templates/coord/coord.db`) мигрирует идемпотентно при запуске службы; резервная копия создаётся командой `python3 ~/.agent-templates/tools/coord/cli.py backup`. Лимиты ресурсов и уборка настраиваются в `resources.json` рядом с `runtime.json` (см. [лимиты диска и уборку](docs/plans/coord-resources.md)).
 
 ### 3. Проверить подключение в OpenCode
 
@@ -85,11 +85,11 @@ python "$env:USERPROFILE\.agent-templates\tools\coord\cli.py" status
 На Linux/macOS выполните `opencode mcp list`, `opencode api plugin.list`, `opencode api agent.list` и `python3 ~/.agent-templates/tools/coord/cli.py status`.
 
 - В `mcp list` проверьте подключения `agentdb`, `aislop` и `arch-tree`.
-- В `plugin.list` проверьте состояние `active` у всех пяти плагинов из таблицы.
+- В `plugin.list` проверьте состояние `active` у всех пяти плагинов из таблицы. `coord.workflow` должен быть один — из пакета `coord-desktop`; второго `coord.workflow` из `plugins/coord.ts` быть не должно. Проверьте также, что `plugins/coord.ts` отсутствует в профиле, а при наличии старого файла он перенесён установщиком в `backup/`.
 - В `agent.list` проверьте пять профилей Coord. В рабочем Git-проекте выберите `coord-coordinator` и вызовите `coord_list`. Для проверки [памяти проекта](docs/plans/coord-opencode.md#память-проекта) по очереди вызовите `coord_decision` и `coord_experience` с аргументом `{"action":"list"}`. Пустые списки допустимы в новом проекте. Если инструменты памяти недоступны, проверьте, что служба и плагин обновлены вместе до протокола 8 и OpenCode перезапущен.
-- `cli.py status` должен показать PID, порт и версию протокола. Панель открывается по полю `panel_url` из `~/.agent-templates/coord/runtime.json`. Если задан `COORD_RUNTIME_DIR`, используйте `runtime.json` оттуда. Полный `runtime.json` и адрес с кодом входа храните локально.
+- `cli.py status` должен показать PID, порт и версию протокола. В OpenCode Desktop 2.5.1+ откройте вкладку Coord через меню `session.panel` → `Coord` (или команду «Открыть команду Coord») и проверьте представления и настройки Coord; HTML-панель по полю `panel_url` из `~/.agent-templates/coord/runtime.json` остаётся диагностической и открывается в браузере. Если задан `COORD_RUNTIME_DIR`, используйте `runtime.json` оттуда. Полный `runtime.json` и адрес с кодом входа храните локально.
 
-Если в OpenCode уже настроена модель, проверьте делегирование. В клоне этого репозитория попросите координатора назначить роли `coord-researcher` задачу прочитать `README.md` и сообщить, какие приложения входят в установку. Убедитесь, что `coord_create` вернул ID вида `task-…`, а задача и отчёт видны в панели Coord.
+Если в OpenCode уже настроена модель, проверьте делегирование. В клоне этого репозитория попросите координатора назначить роли `coord-researcher` задачу прочитать `README.md` и сообщить, какие приложения входят в установку. Убедитесь, что `coord_create` вернул ID вида `task-…`, а задача и отчёт видны на вкладке Coord в OpenCode Desktop (или на диагностической HTML-панели).
 
 MCP-процесс Arch Tree получает свободный HTTP-порт. Чтобы открыть его интерфейс по фиксированному адресу, запустите отдельный экземпляр на том же файле графа.
 
@@ -191,7 +191,7 @@ agent-templates/
 
 [AgentDB](tools/agentdb) хранит документы в SQLite и предоставляет инструменты поиска, записи, проверки состояния и чтения памяти. При установке для OpenCode установщик подключает AgentDB к базе работающего Coord. Путь можно проверить инструментом `agentdb_status`.
 
-По умолчанию AgentDB и Coord используют отдельную базу `~/.agent-templates/coord/coord.db`. Она создаётся автоматически при инициализации MCP Coord. При отдельном запуске AgentDB путь выбирается в таком порядке: `--db`, `AGENTDB_PATH`, `OPENCODE_AGENTDB_PATH`, затем `~/.agent-templates/coord/coord.db`. Для Coord действует порядок `COORD_DB`, `db-path.txt` в каталоге состояния Coord, затем `coord.db` в том же каталоге.
+По умолчанию AgentDB и Coord используют отдельную базу `~/.agent-templates/coord/coord.db`. Она создаётся автоматически при инициализации MCP Coord; схема и миграции применяются идемпотентно при запуске службы. Резервная копия: `python ~/.agent-templates/tools/coord/cli.py backup`. При отдельном запуске AgentDB путь выбирается в таком порядке: `--db`, `AGENTDB_PATH`, `OPENCODE_AGENTDB_PATH`, затем `~/.agent-templates/coord/coord.db`. Для Coord действует порядок `COORD_DB`, `db-path.txt` в каталоге состояния Coord, затем `coord.db` в том же каталоге. Настройки лимитов и уборки лежат в `resources.json` рядом с `runtime.json`; HTML-панель по `panel_url` остаётся диагностикой, а основная панель — вкладка Coord в OpenCode Desktop.
 
 Для отдельной регистрации домена проекта:
 

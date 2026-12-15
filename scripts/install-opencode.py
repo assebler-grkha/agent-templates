@@ -177,7 +177,23 @@ def install_profiles() -> None:
     source = REPO / "plugins/opencode"
     for name in ("plugins", "agents", "skills"):
         (CONFIG / name).mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(REPO / "scripts/coord_desktop.py"),
+            "--repo",
+            str(REPO),
+            "--runtime",
+            str(RUNTIME),
+            "--config",
+            str(CONFIG),
+        ],
+        check=True,
+    )
     for plugin in sorted(source.glob("*.ts")):
+        if plugin.name == "coord.ts":
+            continue
         packaged = CONFIG / "plugins" / plugin.stem
         if packaged.is_dir():
             print(f"Using the existing OpenCode plugin package: {packaged}")
@@ -227,7 +243,7 @@ def main() -> None:
             [cli, "mcp", "add", name, "--global", "--", *command], check=True
         )
     print(
-        f"OpenCode bundle installed in {CONFIG}. Reload OpenCode and verify its plugin, agent, and MCP lists."
+        f"OpenCode bundle installed in {CONFIG}. Coord Desktop is registered in the plugins list. Reload OpenCode and verify its plugin, agent, and MCP lists."
     )
 
 
