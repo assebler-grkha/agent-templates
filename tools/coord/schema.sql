@@ -73,6 +73,15 @@ CREATE TABLE IF NOT EXISTS coord_workspaces (
 CREATE UNIQUE INDEX IF NOT EXISTS coord_workspace_name
     ON coord_workspaces(coordinator, git_dir, name_key) WHERE status <> 'removed';
 
+CREATE TABLE IF NOT EXISTS coord_integration_queues (
+    workspace_id TEXT PRIMARY KEY REFERENCES coord_workspaces(id),
+    items TEXT NOT NULL,
+    head TEXT NOT NULL,
+    state TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    error TEXT
+);
+
 CREATE TABLE IF NOT EXISTS coord_workspace_create_requests (
     coordinator TEXT NOT NULL,
     request_key TEXT NOT NULL,
@@ -109,6 +118,72 @@ CREATE TABLE IF NOT EXISTS coord_workflow_tasks (
 );
 
 CREATE INDEX IF NOT EXISTS coord_workflow_directory ON coord_workflow_tasks(coordinator_directory, status);
+CREATE INDEX IF NOT EXISTS coord_workflow_parent ON coord_workflow_tasks(parent_id);
+
+CREATE TABLE IF NOT EXISTS coord_experience_publications (
+    task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id)
+);
+
+CREATE TABLE IF NOT EXISTS coord_experience_trials (
+    task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id),
+    budget_limits TEXT NOT NULL,
+    delivered_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS coord_workflow_acceptance (
+    task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id),
+    checks TEXT NOT NULL,
+    require_independent_review INTEGER NOT NULL,
+    max_acceptance_returns INTEGER NOT NULL,
+    automatic_returns INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS coord_workflow_acceptance_results (
+    task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
+    revision INTEGER NOT NULL,
+    request_key TEXT,
+    report TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    review_task_id TEXT REFERENCES coord_workflow_tasks(id),
+    PRIMARY KEY (task_id, revision),
+    UNIQUE (task_id, request_key)
+);
+
+CREATE TABLE IF NOT EXISTS coord_workflow_dependencies (
+    task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
+    dependency_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
+    PRIMARY KEY (task_id, dependency_id),
+    CHECK (task_id <> dependency_id)
+);
+
+CREATE INDEX IF NOT EXISTS coord_workflow_dependency ON coord_workflow_dependencies(dependency_id);
+
+CREATE TABLE IF NOT EXISTS coord_workflow_checkpoints (
+    task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
+    request_key TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    progress TEXT NOT NULL,
+    next_step TEXT NOT NULL,
+    saved_at TEXT NOT NULL,
+    PRIMARY KEY (task_id, request_key)
+);
+
+CREATE INDEX IF NOT EXISTS coord_workflow_checkpoint_task ON coord_workflow_checkpoints(task_id);
+
+CREATE TABLE IF NOT EXISTS coord_pending_handoffs (
+    task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id),
+    revision INTEGER NOT NULL,
+    session_id TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS coord_workflow_recovery (
+    task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id),
+    session_generation INTEGER NOT NULL DEFAULT 1,
+    replaced_session TEXT,
+    checkpoint_revision INTEGER,
+    revision_text TEXT,
+    revision_notice TEXT
+);
 
 CREATE TABLE IF NOT EXISTS coord_workflow_messages (
     id TEXT PRIMARY KEY,
@@ -118,6 +193,31 @@ CREATE TABLE IF NOT EXISTS coord_workflow_messages (
     retry_after REAL NOT NULL DEFAULT 0,
     delivered INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS coord_workflow_direct_messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    request_key TEXT NOT NULL,
+    task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
+    coordinator TEXT NOT NULL,
+    git_dir TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    from_address TEXT NOT NULL,
+    to_address TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'delivered', 'discarded')),
+    retry_after REAL NOT NULL DEFAULT 0,
+    UNIQUE(sender, request_key)
+);
+
+CREATE INDEX IF NOT EXISTS coord_workflow_direct_scope
+    ON coord_workflow_direct_messages(coordinator, git_dir, seq);
+CREATE INDEX IF NOT EXISTS coord_workflow_direct_pending
+    ON coord_workflow_direct_messages(seq) WHERE state = 'pending';
+CREATE INDEX IF NOT EXISTS coord_workflow_direct_recipient
+    ON coord_workflow_direct_messages(recipient) WHERE state = 'pending';
 
 CREATE TABLE IF NOT EXISTS coord_messages (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -191,3 +291,122 @@ CREATE INDEX IF NOT EXISTS idx_coord_deliveries_agent ON coord_deliveries(agent_
 CREATE INDEX IF NOT EXISTS idx_coord_events_workspace_seq ON coord_events(workspace, seq);
 CREATE INDEX IF NOT EXISTS idx_coord_approvals_workspace ON coord_approvals(workspace, status);
 CREATE INDEX IF NOT EXISTS idx_coord_locks_expires ON coord_locks(expires_at);
+
+CREATE TABLE IF NOT EXISTS coord_scheduling_policies (
+    coordinator TEXT NOT NULL,
+    coordinator_directory TEXT NOT NULL,
+    max_parallel INTEGER CHECK (max_parallel >= 1),
+    max_depth INTEGER CHECK (max_depth >= 0),
+    paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+    PRIMARY KEY (coordinator, coordinator_directory)
+);
+
+CREATE TABLE IF NOT EXISTS coord_task_scheduling (
+    task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id) ON DELETE CASCADE,
+    priority INTEGER NOT NULL DEFAULT 0 CHECK (priority BETWEEN -10 AND 10),
+    paused INTEGER NOT NULL DEFAULT 0 CHECK (paused IN (0, 1)),
+    awaiting_slot INTEGER NOT NULL DEFAULT 0 CHECK (awaiting_slot IN (0, 1)),
+    bypasses INTEGER NOT NULL DEFAULT 0 CHECK (bypasses >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS coord_budget_limits (
+    coordinator TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    tokens INTEGER,
+    cost_usd REAL,
+    active_ms INTEGER,
+    PRIMARY KEY (coordinator, origin)
+);
+
+CREATE TABLE IF NOT EXISTS coord_budget_sessions (
+    session_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id),
+    sampled_at INTEGER,
+    unavailable INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL NOT NULL DEFAULT 0,
+    model TEXT,
+    mixed_model INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS coord_budget_task ON coord_budget_sessions(task_id);
+
+CREATE TABLE IF NOT EXISTS coord_budget_executions (
+    session_id TEXT NOT NULL REFERENCES coord_budget_sessions(session_id),
+    started_at INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    finished INTEGER NOT NULL,
+    PRIMARY KEY (session_id, started_at)
+);
+
+CREATE TABLE IF NOT EXISTS coord_decisions (
+    id TEXT PRIMARY KEY,
+    project_directory TEXT NOT NULL,
+    decision_key TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    components TEXT NOT NULL,
+    replaces TEXT NOT NULL,
+    reviewed_conflicts TEXT NOT NULL,
+    review_note TEXT,
+    coordinator TEXT NOT NULL,
+    request_key TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    superseded_by TEXT REFERENCES coord_decisions(id) DEFERRABLE INITIALLY DEFERRED,
+    UNIQUE (project_directory, request_key)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS coord_decisions_active_key
+ON coord_decisions(project_directory, decision_key) WHERE superseded_by IS NULL;
+
+CREATE TABLE IF NOT EXISTS coord_workflow_activity (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL REFERENCES coord_workflow_tasks(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    status TEXT,
+    previous_status TEXT,
+    revision INTEGER NOT NULL,
+    reference INTEGER,
+    created_at TEXT NOT NULL DEFAULT (STRFTIME('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS coord_workflow_activity_task
+    ON coord_workflow_activity(task_id, kind, reference);
+
+CREATE TRIGGER IF NOT EXISTS coord_workflow_activity_create
+AFTER INSERT ON coord_workflow_tasks
+BEGIN
+    INSERT INTO coord_workflow_activity (task_id, kind, status, revision)
+    VALUES (NEW.id, 'created', NEW.status, NEW.revision);
+END;
+
+CREATE TRIGGER IF NOT EXISTS coord_workflow_activity_status
+AFTER UPDATE OF status, revision ON coord_workflow_tasks
+WHEN OLD.status <> NEW.status OR OLD.revision <> NEW.revision
+BEGIN
+    INSERT INTO coord_workflow_activity (task_id, kind, status, previous_status, revision)
+    VALUES (NEW.id, CASE
+        WHEN NEW.status = 'accepted' THEN 'accepted'
+        WHEN NEW.status = 'cancelled' THEN 'cancelled'
+        WHEN NEW.revision > OLD.revision AND OLD.status = 'failed' THEN 'retried'
+        WHEN NEW.revision > OLD.revision AND NEW.status IN ('running', 'start') THEN 'revised'
+        ELSE 'status'
+    END, NEW.status, OLD.status, NEW.revision);
+END;
+
+CREATE TRIGGER IF NOT EXISTS coord_workflow_activity_checkpoint
+AFTER INSERT ON coord_workflow_checkpoints
+BEGIN
+    INSERT INTO coord_workflow_activity (task_id, kind, revision, reference)
+    VALUES (NEW.task_id, 'checkpoint', NEW.revision, NEW.rowid);
+END;
+
+CREATE TRIGGER IF NOT EXISTS coord_workflow_activity_acceptance
+AFTER INSERT ON coord_workflow_acceptance_results
+BEGIN
+    INSERT INTO coord_workflow_activity (task_id, kind, revision, reference)
+    VALUES (NEW.task_id, 'acceptance_check', NEW.revision, NEW.rowid);
+END;

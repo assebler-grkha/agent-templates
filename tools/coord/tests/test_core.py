@@ -8,10 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-import sys
-
-sys.path.insert(0, sys_path)
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import core
 from core import Store, CoordError, Conflict, Forbidden, RateLimited, Invalid

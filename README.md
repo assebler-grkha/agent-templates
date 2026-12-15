@@ -86,7 +86,7 @@ python "$env:USERPROFILE\.agent-templates\tools\coord\cli.py" status
 
 - В `mcp list` проверьте подключения `agentdb`, `aislop` и `arch-tree`.
 - В `plugin.list` проверьте состояние `active` у всех пяти плагинов из таблицы.
-- В `agent.list` проверьте пять профилей Coord. В рабочем Git-проекте выберите `coord-coordinator` и проверьте доступность `coord_list`.
+- В `agent.list` проверьте пять профилей Coord. В рабочем Git-проекте выберите `coord-coordinator` и вызовите `coord_list`. Для проверки [памяти проекта](docs/plans/coord-opencode.md#память-проекта) по очереди вызовите `coord_decision` и `coord_experience` с аргументом `{"action":"list"}`. Пустые списки допустимы в новом проекте. Если инструменты памяти недоступны, проверьте, что служба и плагин обновлены вместе до протокола 8 и OpenCode перезапущен.
 - `cli.py status` должен показать PID, порт и версию протокола. Панель открывается по полю `panel_url` из `~/.agent-templates/coord/runtime.json`. Если задан `COORD_RUNTIME_DIR`, используйте `runtime.json` оттуда. Полный `runtime.json` и адрес с кодом входа храните локально.
 
 Если в OpenCode уже настроена модель, проверьте делегирование. В клоне этого репозитория попросите координатора назначить роли `coord-researcher` задачу прочитать `README.md` и сообщить, какие приложения входят в установку. Убедитесь, что `coord_create` вернул ID вида `task-…`, а задача и отчёт видны в панели Coord.

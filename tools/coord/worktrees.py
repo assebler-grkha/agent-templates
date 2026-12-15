@@ -31,12 +31,16 @@ def git(
 
 
 def checkout(directory: str) -> tuple[str, str, str]:
-    root = canonical(git(directory, "rev-parse", "--show-toplevel").stdout.strip())
-    git_dir = canonical(
-        git(
-            directory, "rev-parse", "--path-format=absolute", "--git-common-dir"
-        ).stdout.strip()
-    )
+    paths = git(
+        directory,
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--git-common-dir",
+    ).stdout.splitlines()
+    if len(paths) != 2:
+        raise Conflict("Could not identify the Git checkout and common directory")
+    root, git_dir = map(canonical, paths)
     branch = git(directory, "symbolic-ref", "-q", "HEAD", check=False).stdout.strip()
     return root, git_dir, branch
 

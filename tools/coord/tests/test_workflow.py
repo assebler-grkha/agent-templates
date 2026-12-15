@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import tempfile
@@ -5,11 +6,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from core import Conflict, Forbidden, Store
+from core import Conflict, Forbidden, Invalid, Store
 from workflow import Workflow
 
 
-class WorkflowTest(unittest.TestCase):
+class WorkflowFixture(unittest.TestCase):
     def setUp(self):
         root = tempfile.TemporaryDirectory()
         self.addCleanup(root.cleanup)
@@ -83,6 +84,76 @@ class WorkflowTest(unittest.TestCase):
             )
         )
 
+
+class WorkflowTest(WorkflowFixture):
+    def test_dependencies_survive_peer_message_and_checkpoint_retry(self):
+        first = self.create("first", role="coord-researcher")
+        second = self.create("second", role="coord-reviewer")
+        final = self.create(
+            "final", role="coord-reviewer", depends_on=[first["id"], second["id"]]
+        )
+        self.start(first, "one")
+        self.start(second, "two")
+        origin = str(self.repo)
+        sender = dict(origin=origin, session="one", agent=first["role"])
+        message = dict(**sender, to=second["id"], key="ask", text="Check the API")
+        self.flow.handle("send", message)
+        self.flow.handle("send", message)
+        inbox = self.flow.handle(
+            "inbox", dict(origin=origin, session="two", agent=second["role"])
+        )
+        self.assertEqual([row["text"] for row in inbox["messages"]], ["Check the API"])
+        self.flow.handle(
+            "checkpoint",
+            dict(
+                **sender,
+                id=first["id"],
+                key="save",
+                revision=1,
+                progress="Read API",
+                next_step="Verify schema",
+            ),
+        )
+        self.flow.session_ended("one", deleted=False)
+        # Reopen the store as the daemon would after a restart.
+        self.flow = Workflow(Store(self.flow.store.db_path), self.flow.worktrees)
+        tasks = self.flow.handle("list", {"session": "coordinator"})["tasks"]
+        rows = {task["id"]: task for task in tasks}
+        self.assertEqual(rows[first["id"]]["checkpoint"]["progress"], "Read API")
+        self.assertEqual(len(rows[final["id"]]["blockers"]), 2)
+        with self.assertRaises(Conflict):
+            self.create("writer")
+
+        def decide(task, action):
+            return self.flow.decide(
+                dict(
+                    id=task["id"],
+                    revision=task["revision"],
+                    session="coordinator",
+                    action=action,
+                    text="Check edge cases",
+                )
+            )
+
+        resumed = decide(first, "retry")
+        dispatch = self.flow.dispatch(origin)["task"]
+        self.assertEqual(dispatch["session_id"], "one")
+        self.assertEqual(dispatch["checkpoint"]["next_step"], "Verify schema")
+        self.flow.started(resumed["id"], resumed["revision"])
+        self.report(resumed, "one")
+        decide(resumed, "accept")
+        self.report(second, "two")
+        self.assertIsNone(self.flow.dispatch(origin)["task"])
+        revision = decide(second, "revise")
+        self.assertIsNone(self.flow.dispatch(origin)["task"])
+        self.report(revision, "two")
+        decide(revision, "accept")
+        self.start(final, "three")
+        self.assertIsNone(self.flow.dispatch(origin)["task"])
+        self.report(final, "three")
+        decide(final, "accept")
+        self.assertEqual(self.create("writer")["status"], "queued")
+
     def test_activity_filters_projects_and_limits_reports_to_the_selected_task(self):
         task = self.create("report", role="coord-researcher")
         self.start(task, "worker")
@@ -106,6 +177,21 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(
             filtered["detail"], {"id": other["id"], "report": None, "error": None}
         )
+
+    def test_task_model_and_variant_survive_replay(self):
+        model = {"provider_id": "test-provider", "id": "test-model", "variant": "high"}
+        first = self.create("model", model=model)
+        self.assertEqual(json.loads(first["brief"])["model"], model)
+        self.assertEqual(self.create("model", model=model)["id"], first["id"])
+        with self.assertRaises(Conflict):
+            self.create("model", model={**model, "variant": "low"})
+        for bad in [
+            {"id": "test-model"},
+            {**model, "variant": " "},
+            {**model, "extra": 1},
+        ]:
+            with self.assertRaises(Invalid):
+                self.create("invalid", model=bad)
 
     def test_create_reserves_git_checkout_and_is_idempotent(self):
         task = self.create("first")
