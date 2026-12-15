@@ -100,7 +100,7 @@ $bundle = Join-Path $env:USERPROFILE '.agent-templates'
 
 На Linux/macOS используйте `~/.agent-templates/tools/python-mcp/bin/python ~/.agent-templates/tools/arch-tree/server.py --web-only --port 8765`. Затем откройте [Arch Tree](http://127.0.0.1:8765/). Если порт занят, укажите другой свободный локальный порт.
 
-Подробнее о работе с [Coord](docs/plans/coord-opencode.md) и о [командах OpenCode](https://opencode.ai/docs/cli/commands).
+Подробнее о работе с [Coord](docs/plans/coord-opencode.md), [лимитах диска и уборке рабочих пространств](docs/plans/coord-resources.md) и [командах OpenCode](https://opencode.ai/docs/cli/commands).
 
 ---
 

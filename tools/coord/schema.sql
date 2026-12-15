@@ -120,6 +120,23 @@ CREATE TABLE IF NOT EXISTS coord_workflow_tasks (
 CREATE INDEX IF NOT EXISTS coord_workflow_directory ON coord_workflow_tasks(coordinator_directory, status);
 CREATE INDEX IF NOT EXISTS coord_workflow_parent ON coord_workflow_tasks(parent_id);
 
+CREATE TABLE IF NOT EXISTS coord_resource_artifacts (
+    task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id),
+    directory TEXT NOT NULL UNIQUE,
+    root TEXT NOT NULL,
+    cleaned INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS coord_resource_cleanup (
+    allocation_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    attempted_at REAL NOT NULL,
+    outcome TEXT NOT NULL,
+    detail TEXT,
+    artifact_bytes INTEGER,
+    PRIMARY KEY (allocation_id, kind)
+);
+
 CREATE TABLE IF NOT EXISTS coord_experience_publications (
     task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id)
 );

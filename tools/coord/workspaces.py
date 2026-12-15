@@ -8,6 +8,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager
 from pathlib import Path
 
+import resources
 from core import Conflict, Forbidden, Invalid, NotFound, iso_now, new_id
 from worktrees import (
     allocation,
@@ -180,25 +181,43 @@ class WorkspaceManager:
     def create(self, data: dict) -> dict:
         owner = self._owner(data)
         reserved = self._reserve(data, owner)
+        blocked = None
         with self.transaction() as db:
             workspace = self._owned(db, reserved["id"], owner)
             if workspace["status"] == "creating":
-                prepare_worktree(self.worktrees, workspace)
-                directory = workspace["directory"]
-                if checkout(directory) != (
-                    directory,
-                    workspace["git_dir"],
-                    workspace["branch"],
-                ):
-                    raise Conflict(
-                        "The workspace does not match the stored Coord allocation"
+                policy = resources.policy(self.worktrees)
+                if policy:
+                    check = resources.check(
+                        db,
+                        policy,
+                        self.worktrees,
+                        dict(workspace, writable=True, managed=True),
                     )
-                db.execute(
-                    "UPDATE coord_workspaces SET status = 'ready' WHERE id = ?",
-                    (workspace["id"],),
-                )
-                workspace["status"] = "ready"
-            return workspace
+                    if check["reason"]:
+                        db.execute(
+                            "DELETE FROM coord_workspaces WHERE id = ? AND status = 'creating'",
+                            (workspace["id"],),
+                        )
+                        blocked = check["reason"]
+                if blocked is None:
+                    prepare_worktree(self.worktrees, workspace)
+                    directory = workspace["directory"]
+                    if checkout(directory) != (
+                        directory,
+                        workspace["git_dir"],
+                        workspace["branch"],
+                    ):
+                        raise Conflict(
+                            "The workspace does not match the stored Coord allocation"
+                        )
+                    db.execute(
+                        "UPDATE coord_workspaces SET status = 'ready' WHERE id = ?",
+                        (workspace["id"],),
+                    )
+                    workspace["status"] = "ready"
+        if blocked is not None:
+            raise Conflict(f"Workspace creation is waiting for {blocked}")
+        return workspace
 
     def list(self, data: dict) -> dict:
         owner = self._owner(data)
@@ -311,7 +330,7 @@ class WorkspaceManager:
             )
             return {"workspace_ids": candidates, "task_count": tasks.rowcount}
 
-    def remove(self, data: dict) -> dict:
+    def remove(self, data: dict, *, idle_seconds: int = 0) -> dict:
         owner = self._owner(data)
         with self.transaction() as db:
             workspace = self._owned(db, data["id"], owner)
@@ -326,6 +345,22 @@ class WorkspaceManager:
             )
             if users:
                 raise Conflict(f"The workspace is reserved by {users[0]['id']}")
+            if (
+                idle_seconds
+                and db.execute(
+                    """SELECT 1 FROM coord_workflow_tasks t
+                   JOIN coord_workflow_activity a ON a.task_id = t.id
+                   WHERE (t.workspace_id = ? OR (t.git_dir = ? AND t.branch = ?))
+                   AND julianday(a.created_at) > julianday('now', ?) LIMIT 1""",
+                    (
+                        workspace["id"],
+                        workspace["git_dir"],
+                        workspace["branch"],
+                        f"-{idle_seconds} seconds",
+                    ),
+                ).fetchone()
+            ):
+                raise Conflict("The workspace has recent task activity")
             remove_worktree(self.worktrees, workspace)
             db.execute(
                 "UPDATE coord_workspaces SET status = 'removed' WHERE id = ?",

@@ -15,6 +15,7 @@ import budgets
 import dashboard
 import decisions
 import experience
+import resources
 import scheduling
 from conflicts import declarations, inspect_conflicts, task_ids
 from core import Conflict, Forbidden, Invalid, NotFound, Store, iso_now, new_id, now_ts
@@ -478,6 +479,11 @@ class Workflow:
             if not row:
                 return {"task": None}
             task = verification.attach(db, dict(row))
+            policy = resources.policy(self.worktrees)
+            if policy:
+                pressure = resources.check(db, policy, self.worktrees, task)
+                if pressure["reason"]:
+                    return {"task": None, "resource_block": pressure}
             recovery = self.recovery(db, task["id"])
             checkpoint_revision = recovery.get("checkpoint_revision")
             if checkpoint_revision is not None:
@@ -507,6 +513,10 @@ class Workflow:
                     self.fail(db, task, str(error))
                     return {"task": None}
                 scheduling.admit(db, row, blocked)
+            if policy and (task["managed"] or task["writable"]):
+                task["artifact_directory"] = resources.prepare_artifacts(
+                    db, policy, task["id"]
+                )
             if task["status"] == "queued":
                 db.execute(
                     "UPDATE coord_workflow_tasks SET status = 'creating' WHERE id = ?",
@@ -1212,6 +1222,49 @@ class Workflow:
                 "detail": detail,
             }
 
+    def check_resources(self, data: dict) -> dict:
+        with self.store._conn() as db:
+            actor, owner, _, origin = self.message_actor(db, data)
+            policy = resources.policy(self.worktrees)
+            if not policy:
+                return {"enabled": False, "reason": None}
+            target = (
+                dict(actor)
+                if actor
+                else {
+                    "id": "",
+                    "directory": origin,
+                    "writable": True,
+                    "managed": False,
+                }
+            )
+            if actor and actor["status"] != "running":
+                raise Conflict("Only a running task can check resources for a build")
+            pressure = resources.check(db, policy, self.worktrees, target)
+            last_cleanup = (
+                [
+                    dict(row)
+                    for row in db.execute(
+                        """SELECT g.allocation_id, g.kind, g.attempted_at, g.outcome, g.detail, g.artifact_bytes
+                       FROM coord_resource_cleanup g
+                       WHERE (
+                           g.kind = 'workspace' AND g.allocation_id IN (
+                               SELECT id FROM coord_workspaces WHERE coordinator = ? AND coordinator_directory = ?
+                           )
+                       ) OR (
+                           g.kind <> 'workspace' AND g.allocation_id IN (
+                               SELECT id FROM coord_workflow_tasks WHERE coordinator = ? AND coordinator_directory = ?
+                           )
+                       )
+                       ORDER BY g.attempted_at DESC LIMIT 20""",
+                        (owner, origin, owner, origin),
+                    )
+                ]
+                if actor is None
+                else []
+            )
+            return {"enabled": True, **pressure, "cleanup": last_cleanup}
+
     def handle(self, operation: str, data: dict) -> dict:
         if operation == "integration":
             return integration(self.workspaces, data)
@@ -1227,6 +1280,22 @@ class Workflow:
                     for task in status["waiting"]:
                         if not task["blocked_by"]:
                             task["blocked_by"] = "budget"
+                policy = resources.policy(self.worktrees)
+                if policy:
+                    for task in status["waiting"]:
+                        if task["blocked_by"]:
+                            continue
+                        row = self.task(db, task["id"])
+                        pressure = resources.check(db, policy, self.worktrees, row)
+                        if pressure["reason"]:
+                            task["blocked_by"] = pressure["reason"]
+                            task["resources"] = pressure
+                    ready = sum(
+                        task["blocked_by"] is None for task in status["waiting"]
+                    )
+                    status["recommended_executors"] = min(
+                        ready, status["recommended_executors"]
+                    )
                 return status
         handlers = {
             "desktop": self.desktop,
@@ -1236,6 +1305,7 @@ class Workflow:
             "workspace-candidates": self.workspaces.recovery_candidates,
             "workspace-recover": self.workspaces.recover,
             "workspace-remove": self.workspaces.remove,
+            "resource-check": self.check_resources,
             "context": self.context,
             "create": self.create,
             "decision": self.project_decision,

@@ -763,10 +763,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def ticker() -> None:
+    from resource_gc import sweep
+
+    flow = Workflow(STATE.store, RUNTIME_DIR / "worktrees")
     while True:
         time.sleep(5.0)
         try:
             STATE.tick()
+            sweep(flow)
         except Exception as e:  # noqa: BLE001
             log(f"ticker error: {e}")
 
