@@ -5,6 +5,19 @@ export const roles: Record<string, string> = {
   "coord-coordinator": "Координатор", "coord-builder": "Разработчик",
   "coord-reviewer": "Ревьюер", "coord-tester": "Тестировщик", "coord-researcher": "Исследователь",
 };
+
+export function roleLabels(registry?: readonly { id?: unknown; label?: unknown }[]): Record<string, string> {
+  const labels = { ...roles };
+  if (Array.isArray(registry)) {
+    for (const item of registry) {
+      if (item && typeof item.id === "string" && item.id && typeof item.label === "string" && item.label) {
+        labels[item.id] = item.label;
+      }
+    }
+  }
+  return labels;
+}
+
 const states: Record<string, Badge> = {
   queued: ["В очереди", "waiting"], creating: ["Создание", "waiting"], start: ["Запуск", "waiting"],
   running: ["В работе", "running"], stopping: ["Остановка", "running"],
@@ -13,15 +26,20 @@ const states: Record<string, Badge> = {
 };
 export type Item = TeamRow & { mark: Badge; session?: string };
 
-export function describe(view: View, rows: Row[]): Item[] {
+export function describe(
+  view: View,
+  rows: Row[],
+  registry?: readonly { id?: unknown; label?: unknown }[],
+): Item[] {
+  const roleNames = roleLabels(registry);
   if (view !== "tasks") {
-    return teamRows(view, rows, roles, states).map((row, i): Item => ({
+    return teamRows(view, rows, roleNames, states).map((row, i): Item => ({
       ...row, mark: row.mark ?? states[row.status ?? ""] ?? [row.status ?? "—", "closed"],
       session: typeof rows[i].session_id === "string" ? rows[i].session_id : undefined,
     }));
   }
   return rows.map((row): Item => {
-    const role = roles[String(row.role)] ?? String(row.role);
+    const role = roleNames[String(row.role)] ?? String(row.role);
     const status = String(row.status);
     const fallback = status === "cancelled"
       ? "Задача отменена, отчёт не отправлялся."

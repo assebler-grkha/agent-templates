@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 
+import roles
 from core import Conflict, Forbidden, Invalid
 
 CHECK_KINDS = ("evidence", "test", "aislop")
@@ -124,10 +125,10 @@ def read_checks(criteria: list[dict], value: object) -> list[dict]:
     return [checks[key] for key in by_id if key in checks]
 
 
-def read_review(task: dict, value: object) -> dict:
-    if task["role"] != "coord-reviewer":
+def read_review(db: sqlite3.Connection, task: dict, value: object) -> dict:
+    if not roles.is_reviewer(db, task["role"]):
         raise Forbidden(
-            "Only an assigned coord-reviewer task can submit an independent review"
+            "Only an assigned reviewer task can submit an independent review"
         )
     if not isinstance(value, dict) or value.keys() != {
         "task_id",
@@ -191,7 +192,7 @@ def submit(db: sqlite3.Connection, task: dict, data: dict, text: str) -> dict | 
         return None
     criteria = policy["checks"] if policy else []
     checks = read_checks(criteria, data.get("checks", []))
-    review = read_review(task, data["review"]) if "review" in data else None
+    review = read_review(db, task, data["review"]) if "review" in data else None
     previous = task.get("acceptance_submission")
     if previous:
         if (
@@ -270,11 +271,15 @@ def verify_decision(db: sqlite3.Connection, task: dict, data: dict) -> None:
     reviewer = db.execute(
         """SELECT t.*, r.outcome FROM coord_workflow_tasks t
            JOIN coord_workflow_acceptance_results r ON r.task_id = t.id AND r.revision = t.revision
-           WHERE t.id = ? AND t.status = 'accepted' AND t.role = 'coord-reviewer'""",
+           WHERE t.id = ? AND t.status = 'accepted'""",
         (review_id,),
     ).fetchone()
-    if not reviewer or not independent(task, reviewer):
-        raise Conflict("Expected an accepted independent coord-reviewer task")
+    if (
+        not reviewer
+        or not roles.is_reviewer(db, reviewer["role"])
+        or not independent(task, reviewer)
+    ):
+        raise Conflict("Expected an accepted independent reviewer task")
     review = json.loads(reviewer["outcome"])["review"]
     if (
         not review

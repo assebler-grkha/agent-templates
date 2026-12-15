@@ -3,8 +3,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Plugin } from "@opencode/plugin";
 import workflow from "../../opencode/coord";
-import { Desktop, type Selection } from "./rpc";
+import { Desktop, Knowledge, Resources, Roles, Settings, Workspaces, type Selection } from "./rpc";
 import { readRoles } from "./settings";
+import { daemonCall } from "./server/common";
+import { knowledgeHandlers } from "./server/knowledge";
+import { resourcesHandlers } from "./server/resources";
+import { rolesHandlers } from "./server/roles";
+import { settingsHandlers } from "./server/settings";
+import { workspacesHandlers } from "./server/workspaces";
 
 type Context = Parameters<NonNullable<typeof workflow.setup>>[0];
 
@@ -40,8 +46,24 @@ const desktop: Parameters<typeof Plugin.define>[0] = {
   async setup(ctx) {
     await ctx.rpc.register(Desktop, {
       snapshot: (input, call) => snapshot(ctx, input as Selection, call.signal),
-      roles: async () => ({ roles: await readRoles(ctx) }),
+      roles: async () => {
+        let registry: Array<{ id?: unknown; label?: unknown }> | undefined;
+        try {
+          const reply = await daemonCall("/opencode/roles", {});
+          if (reply.state === "ok" && Array.isArray(reply.value.roles)) {
+            registry = reply.value.roles as Array<{ id?: unknown; label?: unknown }>;
+          }
+        } catch {
+          registry = undefined;
+        }
+        return { roles: await readRoles(ctx, registry) };
+      },
     });
+    await ctx.rpc.register(Roles, rolesHandlers(ctx));
+    await ctx.rpc.register(Settings, settingsHandlers(ctx));
+    await ctx.rpc.register(Resources, resourcesHandlers(ctx));
+    await ctx.rpc.register(Workspaces, workspacesHandlers(ctx));
+    await ctx.rpc.register(Knowledge, knowledgeHandlers(ctx));
     return workflow.setup(ctx);
   },
 };

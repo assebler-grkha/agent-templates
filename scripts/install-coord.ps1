@@ -14,7 +14,10 @@ $daemonFiles = @(
   'coordd.py', 'core.py', 'workflow.py', 'workspaces.py', 'worktrees.py', 'schema.sql',
   'integration_queue.py', 'task_context.py', 'acceptance.py', 'conflicts.py',
   'scheduling.py', 'budgets.py', 'dashboard.py', 'decisions.py', 'experience.py',
-  'resources.py', 'resource_gc.py'
+  'resources.py', 'resource_gc.py', 'roles.py', 'desktop_api.py',
+  'desktop_roles.py', 'desktop_resources.py', 'desktop_workspaces.py',
+  'desktop_knowledge.py', 'desktop_settings.py', 'integration_preview.py',
+  'templates.py', 'project_rules.py'
 )
 $openCodeSource = Join-Path $RepoRoot "plugins\opencode"
 $openCodeConfig = if ($env:OPENCODE_CONFIG_DIR) { $env:OPENCODE_CONFIG_DIR } else {

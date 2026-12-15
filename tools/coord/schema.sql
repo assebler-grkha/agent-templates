@@ -152,7 +152,8 @@ CREATE TABLE IF NOT EXISTS coord_workflow_acceptance (
     checks TEXT NOT NULL,
     require_independent_review INTEGER NOT NULL,
     max_acceptance_returns INTEGER NOT NULL,
-    automatic_returns INTEGER NOT NULL DEFAULT 0
+    automatic_returns INTEGER NOT NULL DEFAULT 0,
+    auto_accept INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS coord_workflow_acceptance_results (
@@ -427,3 +428,57 @@ BEGIN
     INSERT INTO coord_workflow_activity (task_id, kind, revision, reference)
     VALUES (NEW.task_id, 'acceptance_check', NEW.revision, NEW.rowid);
 END;
+
+-- schema v9: dynamic Coord roles and desktop configuration
+CREATE TABLE IF NOT EXISTS coord_roles (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL DEFAULT 'worker',
+    writable INTEGER NOT NULL DEFAULT 0,
+    reviewer INTEGER NOT NULL DEFAULT 0,
+    builtin INTEGER NOT NULL DEFAULT 0,
+    protected INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    archived INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    archived_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS coord_acceptance_defaults (
+    role_id TEXT PRIMARY KEY REFERENCES coord_roles(id),
+    checks TEXT NOT NULL DEFAULT '[]',
+    require_independent_review INTEGER NOT NULL DEFAULT 0,
+    max_acceptance_returns INTEGER NOT NULL DEFAULT 1,
+    auto_accept INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS coord_task_templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    acceptance TEXT NOT NULL DEFAULT '',
+    payload TEXT NOT NULL DEFAULT '{}',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS coord_project_rules (
+    project_directory TEXT PRIMARY KEY,
+    rules TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT ''
+);
+
+INSERT OR IGNORE INTO coord_roles
+    (id, label, description, kind, writable, reviewer, builtin, protected, enabled, archived, created_at, updated_at)
+VALUES
+    ('coord-coordinator', 'Координатор', 'Встроенная роль координатора', 'coordinator', 0, 0, 1, 1, 1, 0, 0, 0),
+    ('coord-builder', 'Разработчик', 'Встроенная роль разработчика', 'worker', 1, 0, 1, 1, 1, 0, 0, 0),
+    ('coord-reviewer', 'Ревьюер', 'Встроенная роль независимого ревьюера', 'worker', 0, 1, 1, 1, 1, 0, 0, 0),
+    ('coord-tester', 'Тестировщик', 'Встроенная роль тестировщика', 'worker', 1, 0, 1, 1, 1, 0, 0, 0),
+    ('coord-researcher', 'Исследователь', 'Встроенная роль исследователя', 'worker', 0, 0, 1, 1, 1, 0, 0, 0);

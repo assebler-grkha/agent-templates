@@ -14,8 +14,10 @@ import acceptance as verification
 import budgets
 import dashboard
 import decisions
+import desktop_api
 import experience
 import resources
+import roles as role_registry
 import scheduling
 from conflicts import declarations, inspect_conflicts, task_ids
 from core import Conflict, Forbidden, Invalid, NotFound, Store, iso_now, new_id, now_ts
@@ -24,13 +26,6 @@ from task_context import assemble
 from workspaces import WorkspaceManager, active_checkout_tasks, workspace_for_task
 from worktrees import allocation, canonical, checkout, prepare_worktree, remove_worktree
 
-# A test runner may generate files even when its task is verification only.
-ROLES = {
-    "coord-builder": True,
-    "coord-tester": True,
-    "coord-reviewer": False,
-    "coord-researcher": False,
-}
 MESSAGE_STATES = ("running", "reported")
 MESSAGE_FIELDS = ("id", "from_address", "to_address", "text", "created_at", "state")
 MESSAGE_PAGE_SIZE = 50
@@ -285,8 +280,9 @@ class Workflow:
 
     def create(self, data: dict) -> dict:
         role = data.get("role")
-        if role not in ROLES:
-            raise Invalid("Unknown Coord role")
+        with self.store._conn() as db:
+            role_registry.require_worker_role(db, role)
+            writable = role_registry.writable_for(db, role)
         title = data.get("title", "").strip()
         if (
             not title
@@ -294,7 +290,6 @@ class Workflow:
             or not data.get("acceptance", "").strip()
         ):
             raise Invalid("Title, description and acceptance criteria are required")
-        writable = ROLES[role]
         model = budgets.model_ref(data.get("model"))
         mode = data.get("worktree", False)
         lesson_ids = (
@@ -1169,6 +1164,17 @@ class Workflow:
             )
             return self.task(db, task_id)
 
+    def desktop_command(self, data: dict) -> dict:
+        return desktop_api.command(self, data)
+
+    def desktop_read(self, data: dict) -> dict:
+        return desktop_api.read(self, data)
+
+    def roles(self, data: dict) -> dict:
+        with self.store._lock, self.store._conn() as db, db:
+            role_registry.ensure_builtin_roles(db)
+            return {"roles": role_registry.public_list(db)}
+
     def desktop(self, data: dict[str, object]) -> dashboard.DesktopActivity:
         view = data.get("view")
         if not isinstance(view, str) or view not in dashboard.DESKTOP_VIEWS:
@@ -1299,6 +1305,9 @@ class Workflow:
                 return status
         handlers = {
             "desktop": self.desktop,
+            "desktop-command": self.desktop_command,
+            "desktop-read": self.desktop_read,
+            "roles": self.roles,
             "handoff": self.request_handoff,
             "workspace-create": self.workspaces.create,
             "workspace-list": self.workspaces.list,

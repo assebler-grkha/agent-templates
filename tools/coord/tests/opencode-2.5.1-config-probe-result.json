@@ -1,0 +1,269 @@
+{
+  "version": "opencode v2.5.1",
+  "config_sources": [
+    {
+      "type": "document",
+      "path": "opencode.json"
+    },
+    {
+      "type": "document",
+      "path": "opencode.jsonc"
+    },
+    {
+      "type": "directory",
+      "path": "opencode"
+    }
+  ],
+  "agents_before_reload": [
+    "build",
+    "general",
+    "explore",
+    "compaction",
+    "title",
+    "summary",
+    "plan"
+  ],
+  "jsonc_document_loaded": true,
+  "json_document_loaded": true,
+  "session_create_config_only": {
+    "agent": "probe-jsonc",
+    "ok": true
+  },
+  "switch_before_reload": {
+    "ok": true,
+    "session_agent": "probe-json"
+  },
+  "agents_after_reload": [
+    "build",
+    "general",
+    "explore",
+    "compaction",
+    "title",
+    "summary",
+    "plan",
+    "probe-json",
+    "probe-jsonc"
+  ],
+  "agent_jsonc": {
+    "id": "probe-jsonc",
+    "name": "probe-jsonc",
+    "request": {
+      "settings": {},
+      "headers": {},
+      "body": {}
+    },
+    "system": "from-jsonc",
+    "description": "jsonc agent",
+    "mode": "primary",
+    "hidden": false,
+    "permissions": [
+      {
+        "action": "*",
+        "resource": "*",
+        "effect": "allow"
+      },
+      {
+        "action": "read",
+        "resource": "*.env",
+        "effect": "ask"
+      },
+      {
+        "action": "read",
+        "resource": "*.env.*",
+        "effect": "ask"
+      },
+      {
+        "action": "read",
+        "resource": "*.env.example",
+        "effect": "allow"
+      },
+      {
+        "action": "browser",
+        "resource": "*",
+        "effect": "deny"
+      },
+      {
+        "action": "skill",
+        "resource": "browser",
+        "effect": "deny"
+      }
+    ]
+  },
+  "agent_json": {
+    "id": "probe-json",
+    "name": "probe-json",
+    "request": {
+      "settings": {},
+      "headers": {},
+      "body": {}
+    },
+    "system": "from-json",
+    "description": "json agent",
+    "mode": "primary",
+    "hidden": false,
+    "permissions": [
+      {
+        "action": "*",
+        "resource": "*",
+        "effect": "allow"
+      },
+      {
+        "action": "read",
+        "resource": "*.env",
+        "effect": "ask"
+      },
+      {
+        "action": "read",
+        "resource": "*.env.*",
+        "effect": "ask"
+      },
+      {
+        "action": "read",
+        "resource": "*.env.example",
+        "effect": "allow"
+      },
+      {
+        "action": "browser",
+        "resource": "*",
+        "effect": "deny"
+      },
+      {
+        "action": "skill",
+        "resource": "browser",
+        "effect": "deny"
+      }
+    ]
+  },
+  "direct_get_jsonc": {
+    "status": 200,
+    "mode": "primary",
+    "system": "from-jsonc"
+  },
+  "direct_get_json": {
+    "status": 200,
+    "mode": "primary",
+    "system": "from-json"
+  },
+  "agents_after_patch": [
+    "build",
+    "general",
+    "explore",
+    "compaction",
+    "title",
+    "summary",
+    "plan",
+    "probe-json",
+    "probe-jsonc",
+    "probe-added"
+  ],
+  "agent_added": {
+    "id": "probe-added",
+    "name": "probe-added",
+    "request": {
+      "settings": {},
+      "headers": {},
+      "body": {}
+    },
+    "system": "added-after-start",
+    "mode": "primary",
+    "hidden": false,
+    "permissions": [
+      {
+        "action": "*",
+        "resource": "*",
+        "effect": "allow"
+      },
+      {
+        "action": "read",
+        "resource": "*.env",
+        "effect": "ask"
+      },
+      {
+        "action": "read",
+        "resource": "*.env.*",
+        "effect": "ask"
+      },
+      {
+        "action": "read",
+        "resource": "*.env.example",
+        "effect": "allow"
+      },
+      {
+        "action": "browser",
+        "resource": "*",
+        "effect": "deny"
+      },
+      {
+        "action": "skill",
+        "resource": "browser",
+        "effect": "deny"
+      }
+    ]
+  },
+  "switch_added": {
+    "ok": true,
+    "session_agent": "probe-added"
+  },
+  "agents_after_disable": [
+    "build",
+    "general",
+    "explore",
+    "compaction",
+    "title",
+    "summary",
+    "plan",
+    "probe-json",
+    "probe-jsonc",
+    "probe-added"
+  ],
+  "agent_disabled": null,
+  "switch_disabled": {
+    "ok": true,
+    "session_agent": "probe-disabled"
+  },
+  "switch_missing": {
+    "ok": true,
+    "session_agent": "probe-missing"
+  },
+  "direct_get_disabled": {
+    "status": 404
+  },
+  "direct_get_missing": {
+    "status": 404
+  },
+  "session_after_switches": "probe-missing",
+  "conclusion": {
+    "priority": "opencode.jsonc",
+    "priority_evidence": {
+      "jsonc_system": "from-jsonc",
+      "jsonc_mode": "primary",
+      "agents_after_reload_contains_jsonc": true,
+      "agents_after_reload_contains_json": true
+    },
+    "jsonc_comments_loaded": true,
+    "agents_listed_before_reload": false,
+    "config_only_selectable": true,
+    "config_only_listed": true,
+    "config_only_system": "from-jsonc",
+    "config_only_mode": "primary",
+    "reload_applies_without_restart": true,
+    "disabled_listed": false,
+    "disabled_direct_get": {
+      "status": 404
+    },
+    "disabled_switch": {
+      "ok": true,
+      "session_agent": "probe-disabled"
+    },
+    "missing_listed": false,
+    "missing_direct_get": {
+      "status": 404
+    },
+    "missing_switch": {
+      "ok": true,
+      "session_agent": "probe-missing"
+    },
+    "fallback_needed": false,
+    "fallback": null
+  }
+}

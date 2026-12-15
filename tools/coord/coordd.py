@@ -38,6 +38,7 @@ PANEL_DIR = Path(__file__).resolve().parent / "panel"
 
 DEFAULT_PORT = int(os.environ.get("COORD_PORT", "7317"))
 WORKFLOW_PROTOCOL = 8
+DESKTOP_FEATURES = ["roles", "desktop-read", "desktop-command"]
 
 
 def log(msg: str) -> None:
@@ -95,6 +96,7 @@ class DaemonState:
             "db": str(self.db_path),
             "started_at": self.started_at,
             "workflow_protocol": WORKFLOW_PROTOCOL,
+            "desktop_features": DESKTOP_FEATURES,
         }
         pending = RUNTIME_FILE.with_name(f"runtime-{os.getpid()}.tmp")
         fd = os.open(str(pending), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -350,6 +352,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "ok": True,
                     "version": SCHEMA_VERSION,
                     "workflow_protocol": WORKFLOW_PROTOCOL,
+                    "features": DESKTOP_FEATURES,
                     "pid": os.getpid(),
                 },
             )

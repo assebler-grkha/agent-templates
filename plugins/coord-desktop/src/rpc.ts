@@ -1,4 +1,10 @@
 import { Rpc } from "@opencode/plugin/rpc";
+export * from "./rpc/common.js";
+export { Roles } from "./rpc/roles.js";
+export { Settings } from "./rpc/settings.js";
+export { Resources } from "./rpc/resources.js";
+export { Workspaces } from "./rpc/workspaces.js";
+export { Knowledge } from "./rpc/knowledge.js";
 
 export const views = {
   tasks: "Задачи", team: "Команда", graph: "Граф", resources: "Ресурсы", workspaces: "Рабочие места",
