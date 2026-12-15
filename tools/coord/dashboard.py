@@ -30,7 +30,7 @@ VIEWS = frozenset(
         "experience",
     }
 )
-DESKTOP_VIEWS = (VIEWS - {"team"}) | {"tasks"}
+DESKTOP_VIEWS = VIEWS | {"tasks"}
 
 TASK_SCOPE = """(:project IS NULL OR t.coordinator_directory = :project)
     AND (:coordinator IS NULL OR t.coordinator = :coordinator)"""

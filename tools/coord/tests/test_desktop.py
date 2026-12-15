@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import coordd
 from core import Forbidden, Invalid, Store
 from dashboard import DESKTOP_VIEWS, ROW_LIMIT, TASK_DETAIL_LIMIT, DesktopActivity
+from test_workflow import WorkflowFixture
 from workflow import Workflow
 from worktrees import canonical
 
@@ -124,7 +125,7 @@ class DesktopTest(unittest.TestCase):
                 self.assertRaises(Forbidden),
             ):
                 self.query(session=session, origin=origin)
-        for view in ("projects", "team", ""):
+        for view in ("projects", "invalid", ""):
             with self.subTest(view=view), self.assertRaises(Invalid):
                 self.query(view=view)
         for origin in ("relative", self.project + "\0"):
@@ -205,3 +206,34 @@ class DesktopTest(unittest.TestCase):
                 connection.close()
                 server.shutdown()
                 thread.join(5)
+
+
+class DesktopWorktreeTest(WorkflowFixture):
+    def test_real_worker_checkout_maps_to_its_coordinator_team(self) -> None:
+        task = self.create("desktop-worker", worktree=True)
+        self.start(task, "worker")
+        foreign = self.create(
+            "foreign-team", session="other-coordinator", worktree=True
+        )
+        origin = task["directory"]
+        self.assertNotEqual(origin, canonical(self.repo))
+        self.assertTrue(Path(origin).is_dir())
+        for view in ("tasks", "team", "graph", "resources"):
+            with self.subTest(view=view):
+                coordinator = self.flow.desktop(
+                    {"view": view, "origin": str(self.repo), "session": "coordinator"}
+                )
+                worker = self.flow.desktop(
+                    {"view": view, "origin": origin, "session": "worker"}
+                )
+                self.assertEqual(worker, coordinator)
+                self.assertEqual(worker["project"], canonical(self.repo))
+                self.assertEqual(
+                    worker["counts"], {"running": 1, "waiting": 0, "closed": 0}
+                )
+                self.assertEqual([row["id"] for row in worker["rows"]], [task["id"]])
+                self.assertNotIn(foreign["id"], json.dumps(worker))
+        with self.assertRaises(Forbidden):
+            self.flow.desktop(
+                {"view": "team", "origin": str(self.repo), "session": "worker"}
+            )
