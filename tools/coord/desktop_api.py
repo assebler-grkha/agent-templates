@@ -51,6 +51,22 @@ MODULES = (
 ACTION_FIELDS: dict[str, frozenset[str]] = {}
 
 
+def _payload_fields(action: str) -> frozenset[str]:
+    allowed = set(ACTION_FIELDS.get(action, frozenset()))
+    for module in MODULES:
+        fields = getattr(module, "PAYLOAD_FIELDS", {})
+        if not isinstance(fields, dict):
+            raise Invalid("Invalid desktop payload registry")
+        if action in fields:
+            value = fields[action]
+            if not isinstance(value, (set, frozenset, tuple, list)) or any(
+                not isinstance(key, str) for key in value
+            ):
+                raise Invalid("Invalid desktop payload fields")
+            allowed.update(value)
+    return frozenset(allowed)
+
+
 @dataclass(frozen=True)
 class DesktopActor:
     flow: Any
@@ -158,7 +174,7 @@ def _validate_action(
         raise Invalid("Unknown desktop action")
     if not isinstance(payload, dict):
         raise Invalid("Desktop payload must be an object")
-    allowed = ACTION_FIELDS.get(action, frozenset())
+    allowed = _payload_fields(action)
     if any(not isinstance(key, str) for key in payload):
         raise Invalid("Desktop payload keys must be strings")
     reserved = FORBIDDEN_PAYLOAD & set(payload)
