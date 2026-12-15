@@ -181,6 +181,7 @@ class WorkspaceManager:
     def create(self, data: dict) -> dict:
         owner = self._owner(data)
         reserved = self._reserve(data, owner)
+        blocked = None
         with self.transaction() as db:
             workspace = self._owned(db, reserved["id"], owner)
             if workspace["status"] == "creating":
@@ -193,25 +194,30 @@ class WorkspaceManager:
                         dict(workspace, writable=True, managed=True),
                     )
                     if check["reason"]:
-                        raise Conflict(
-                            f"Workspace creation is waiting for {check['reason']}"
+                        db.execute(
+                            "DELETE FROM coord_workspaces WHERE id = ? AND status = 'creating'",
+                            (workspace["id"],),
                         )
-                prepare_worktree(self.worktrees, workspace)
-                directory = workspace["directory"]
-                if checkout(directory) != (
-                    directory,
-                    workspace["git_dir"],
-                    workspace["branch"],
-                ):
-                    raise Conflict(
-                        "The workspace does not match the stored Coord allocation"
+                        blocked = check["reason"]
+                if blocked is None:
+                    prepare_worktree(self.worktrees, workspace)
+                    directory = workspace["directory"]
+                    if checkout(directory) != (
+                        directory,
+                        workspace["git_dir"],
+                        workspace["branch"],
+                    ):
+                        raise Conflict(
+                            "The workspace does not match the stored Coord allocation"
+                        )
+                    db.execute(
+                        "UPDATE coord_workspaces SET status = 'ready' WHERE id = ?",
+                        (workspace["id"],),
                     )
-                db.execute(
-                    "UPDATE coord_workspaces SET status = 'ready' WHERE id = ?",
-                    (workspace["id"],),
-                )
-                workspace["status"] = "ready"
-            return workspace
+                    workspace["status"] = "ready"
+        if blocked is not None:
+            raise Conflict(f"Workspace creation is waiting for {blocked}")
+        return workspace
 
     def list(self, data: dict) -> dict:
         owner = self._owner(data)

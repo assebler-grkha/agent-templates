@@ -181,6 +181,11 @@ const plugin: Parameters<typeof Plugin.define>[0] = {
               location: { directory: task.directory },
               permissions: [
                 { action: "external_directory", resource: "*", effect: "deny" },
+                ...(task.artifact_directory ? [{
+                  action: "external_directory" as const,
+                  resource: task.artifact_directory.replace(/\\/g, "/").replace(/\/+$/, "") + "/*",
+                  effect: "allow" as const,
+                }] : []),
                 ...["branch", "checkout", "clean", "reset", "switch", "worktree"].map((command) => ({
                   action: "shell", resource: `git ${command} *`, effect: "deny" as const,
                 })),

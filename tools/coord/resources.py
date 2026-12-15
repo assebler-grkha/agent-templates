@@ -145,21 +145,30 @@ def check(db, config: Policy, worktrees: Path, task: dict) -> dict:
     reserve = config.task_disk * (
         reserved_tasks(db, task["id"]) + int(bool(task["writable"] or task["managed"]))
     )
-    paths = dict.fromkeys(
-        (worktrees.parent, Path(task["directory"]), *config.protected_paths),
-        config.disk_floor,
-    )
-    paths.setdefault(config.artifacts, config.artifact_floor)
+    paths: dict[str, tuple[Path, int]] = {}
+
+    def add(path: Path, floor: int) -> None:
+        key = os.path.normcase(os.path.abspath(path))
+        if key not in paths:
+            paths[key] = (Path(os.path.abspath(path)), floor)
+
+    for path in (worktrees.parent, task["directory"], *config.protected_paths):
+        add(Path(path), config.disk_floor)
+    for key in ("repository", "git_dir"):
+        if task.get(key):
+            add(Path(task[key]), config.disk_floor)
+    add(config.artifacts, config.artifact_floor)
     existing = db.execute(
-        "SELECT directory FROM coord_resource_artifacts WHERE task_id = ? AND NOT cleaned",
+        "SELECT directory, root FROM coord_resource_artifacts WHERE task_id = ? AND NOT cleaned",
         (task["id"],),
     ).fetchone()
     if existing:
-        paths.setdefault(Path(existing["directory"]), config.artifact_floor)
+        add(Path(existing["root"]), config.artifact_floor)
+        add(Path(existing["directory"]), config.artifact_floor)
     disks = []
     ram = None
     try:
-        for path, floor in paths.items():
+        for path, floor in paths.values():
             probe = path if path in config.protected_paths else existing_parent(path)
             disks.append(
                 {
@@ -202,21 +211,37 @@ def artifact_path(config: Policy, task_id: str) -> Path:
     return path
 
 
+def owned_scratch(directory: Path, task_id: str, root: Path) -> Path:
+    if not root.is_absolute() or not directory.is_absolute():
+        raise Conflict("Invalid stored Coord scratch path")
+    root = Path(os.path.abspath(root))
+    directory = Path(os.path.abspath(directory))
+    if directory != root / task_id:
+        raise Conflict("Coord scratch path is outside its registered root")
+    safe_directory(root)
+    safe_directory(directory)
+    if os.path.normcase(str(directory.resolve(strict=False))) != os.path.normcase(
+        str(directory)
+    ):
+        raise Conflict("Coord scratch path resolves outside its registered root")
+    return directory
+
+
 def prepare_artifacts(db, config: Policy, task_id: str) -> str:
     row = db.execute(
-        "SELECT directory FROM coord_resource_artifacts WHERE task_id = ?", (task_id,)
+        "SELECT directory, root FROM coord_resource_artifacts WHERE task_id = ?",
+        (task_id,),
     ).fetchone()
     if row:
-        path = Path(row["directory"])
-        safe_directory(path)
+        path = owned_scratch(Path(row["directory"]), task_id, Path(row["root"]))
         path.mkdir(parents=True, exist_ok=True)
         return str(path)
     path = artifact_path(config, task_id)
     if path.exists():
         raise Conflict("Coord scratch allocation already exists without a registration")
     db.execute(
-        "INSERT INTO coord_resource_artifacts(task_id,directory) VALUES (?,?)",
-        (task_id, str(path)),
+        "INSERT INTO coord_resource_artifacts(task_id,directory,root) VALUES (?,?,?)",
+        (task_id, str(path), str(config.artifacts)),
     )
     # The worker creates the last directory after admission. Nothing is exposed
     # to it until this transaction has committed.
@@ -243,14 +268,13 @@ def logical_size(path: Path, device: int) -> int:
     return size
 
 
-def remove_artifacts(path: Path, task_id: str) -> int:
-    if not path.is_absolute() or path.name != task_id:
-        raise Conflict("Invalid stored Coord scratch path")
-    safe_directory(path)
+def remove_artifacts(path: Path, task_id: str, root: Path) -> int:
+    path = owned_scratch(path, task_id, root)
     if not path.is_dir():
         return 0
     if os.name != "nt" and path.is_mount():
         raise Conflict("Coord scratch allocation is a mount point")
     size = logical_size(path, path.stat().st_dev)
+    owned_scratch(path, task_id, root)
     shutil.rmtree(path)
     return size

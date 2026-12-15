@@ -123,6 +123,7 @@ CREATE INDEX IF NOT EXISTS coord_workflow_parent ON coord_workflow_tasks(parent_
 CREATE TABLE IF NOT EXISTS coord_resource_artifacts (
     task_id TEXT PRIMARY KEY REFERENCES coord_workflow_tasks(id),
     directory TEXT NOT NULL UNIQUE,
+    root TEXT NOT NULL,
     cleaned INTEGER NOT NULL DEFAULT 0
 );
 

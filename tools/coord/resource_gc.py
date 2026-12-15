@@ -63,7 +63,7 @@ def sweep(flow: Workflow) -> None:
         artifacts = db.execute(
             TERMINAL
             + """
-            SELECT c.id, a.directory FROM closed c JOIN coord_resource_artifacts a ON a.task_id = c.id
+            SELECT c.id, a.directory, a.root FROM closed c JOIN coord_resource_artifacts a ON a.task_id = c.id
             LEFT JOIN coord_resource_cleanup g ON g.allocation_id = c.id AND g.kind = 'artifacts'
             WHERE NOT a.cleaned AND COALESCE(g.attempted_at,0) < ?
             ORDER BY COALESCE(g.attempted_at,0), c.id LIMIT 2
@@ -102,7 +102,9 @@ def sweep(flow: Workflow) -> None:
             flow,
             row["id"],
             "artifacts",
-            lambda row=row: remove_artifacts(Path(row["directory"]), row["id"]),
+            lambda row=row: remove_artifacts(
+                Path(row["directory"]), row["id"], Path(row["root"])
+            ),
         )
     for row in worktrees:
         record(

@@ -14,7 +14,7 @@ from test_workflow import WorkflowFixture
 
 import resource_gc
 import resources
-from core import Conflict, Invalid, Store
+from core import Conflict, Forbidden, Invalid, Store
 from workflow import Workflow
 
 
@@ -54,10 +54,11 @@ class ResourceTest(WorkflowFixture):
     @staticmethod
     def measure(free, *, monitored=None):
         def usage(path):
+            same = monitored is not None and os.path.normcase(
+                os.path.abspath(path)
+            ) == os.path.normcase(os.path.abspath(monitored))
             return SimpleNamespace(
-                free=free
-                if monitored is None or path == monitored
-                else 200 * resources.GIB
+                free=free if monitored is None or same else 200 * resources.GIB
             )
 
         return patch("resources.shutil.disk_usage", side_effect=usage)
@@ -79,6 +80,12 @@ class ResourceTest(WorkflowFixture):
                         name="Space",
                         directory=str(self.repo),
                     )
+                )
+            with self.flow.transaction() as db:
+                self.assertIsNone(
+                    db.execute(
+                        "SELECT 1 FROM coord_workspaces WHERE name = 'Space'"
+                    ).fetchone()
                 )
         with self.measure(80 * resources.GIB):
             self.start(first, "one")
@@ -112,6 +119,23 @@ class ResourceTest(WorkflowFixture):
             [row["resource_block"]["reason"] for row in dispatched if not row["task"]],
             ["disk_space"],
         )
+
+    def test_disk_pressure_checks_repository_volume(self):
+        self.configure(disk_floor_gib=60, task_disk_gib=12)
+        task = self.create("repository-volume", worktree=True)
+        git_dir = Path(self.repo) / ".git"
+        with self.measure(59 * resources.GIB, monitored=git_dir):
+            blocked = self.flow.dispatch(str(self.repo))
+        self.assertEqual(blocked["resource_block"]["reason"], "disk_space")
+        self.assertEqual(
+            os.path.normcase(blocked["resource_block"]["path"]),
+            os.path.normcase(str(git_dir)),
+        )
+        self.assertFalse(Path(task["directory"]).exists())
+
+    def test_resource_check_rejects_wrong_agent(self):
+        with self.assertRaises(Forbidden):
+            self.flow.check_resources({**self.owner, "agent": "coord-builder"})
 
     def test_checks_protected_volume_and_ram(self):
         protected = self.root / "docker"
@@ -223,6 +247,41 @@ class ResourceTest(WorkflowFixture):
             )
         resource_gc.sweep(self.flow)
         self.assertFalse(Path(workspace["directory"]).exists())
+
+    def test_gc_rejects_tampered_artifact_path(self):
+        task, path = self.artifacts("tampered")
+        victim_root = self.root / "other-root"
+        victim = victim_root / task["id"]
+        victim.mkdir(parents=True)
+        (victim / "keep.txt").write_text("keep", encoding="utf-8")
+        with self.flow.transaction() as db:
+            db.execute(
+                "UPDATE coord_resource_artifacts SET directory = ? WHERE task_id = ?",
+                (str(victim), task["id"]),
+            )
+        self.report(task, "worker-tampered")
+        self.decide(task, "accept")
+        resource_gc.sweep(self.flow)
+        self.assertTrue((victim / "keep.txt").exists())
+        outcomes = {
+            row["kind"]: row["outcome"]
+            for row in self.flow.check_resources(self.owner)["cleanup"]
+        }
+        self.assertEqual(outcomes["artifacts"], "blocked")
+
+    def test_gc_honors_cleanup_grace_period(self):
+        self.configure(cleanup_grace_seconds=3600)
+        task, path = self.artifacts("grace")
+        self.report(task, "worker-grace")
+        self.decide(task, "accept")
+        resource_gc.sweep(self.flow)
+        self.assertTrue(path.exists())
+        self.assertFalse(
+            any(
+                row["kind"] == "artifacts"
+                for row in self.flow.check_resources(self.owner)["cleanup"]
+            )
+        )
 
     def test_invalid_configuration_prevents_launch(self):
         task = self.create("first", worktree=True)
